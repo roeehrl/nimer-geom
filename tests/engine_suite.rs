@@ -1719,3 +1719,86 @@ fn test_48_determinism_identical_hashes_and_generated_bindings_up_to_date() {
         );
     }
 }
+
+#[test]
+fn test_49_multi_flight_u_stair_with_landing_and_waist() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F0".into(),
+        Storey {
+            id: "F0".into(),
+            name: BilingualText::new("קומת קרקע", "Ground Floor"),
+            order: 0,
+            elevation: Val::from_drawing(0.0),
+            floor_to_floor: Val::from_drawing(3.37),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    doc.building.storeys.insert(
+        "F1".into(),
+        Storey {
+            id: "F1".into(),
+            name: BilingualText::new("קומה 1", "Floor 1"),
+            order: 1,
+            elevation: Val::from_drawing(3.37),
+            floor_to_floor: Val::from_drawing(2.71),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    doc.building.stairs.insert(
+        "ST1".into(),
+        nimer_geom::document::Stair {
+            id: "ST1".into(),
+            label: "F0-ST01".into(),
+            storey: "F0".into(),
+            to_storey: Some("F1".into()),
+            flights: vec![
+                nimer_geom::document::Flight {
+                    start: Point2::new(0.0, 0.45),
+                    end: Point2::new(2.40, 0.45),
+                    risers: 9,
+                    width_m: 0.90,
+                },
+                nimer_geom::document::Flight {
+                    start: Point2::new(2.40, 1.55),
+                    end: Point2::new(0.0, 1.55),
+                    risers: 9,
+                    width_m: 0.90,
+                },
+            ],
+            riser: Val::from_drawing(0.187),
+            tread: Val::from_drawing(0.27),
+            width: Val::from_drawing(0.90),
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    let dl = compile_display_list(&doc);
+    let st_el = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "ST1")
+        .expect("stair element must be compiled");
+    // Exact rise targets F1 elevation (3.37 m) with landing extending past x = 2.40 m!
+    assert!((st_el.height_m - 3.37).abs() < 1e-4, "got {}", st_el.height_m);
+    assert!(st_el.bbox.max[0] >= 3.25, "landing must extend past flight end: {:?}", st_el.bbox);
+    assert!(st_el.bbox.max[1] >= 1.95, "both flights must be included: {:?}", st_el.bbox);
+    assert!(
+        dl.batches_3d.iter().any(|b| b.material_id == "mat_railing"),
+        "inner stair handrail must be generated"
+    );
+    // Upper flight steps must have sloped waist soffit (not resting solid on z = 0)
+    let stair_batch = dl
+        .batches_3d
+        .iter()
+        .find(|b| b.material_id == "mat_stair")
+        .expect("mat_stair batch");
+    let has_elevated_bottom = stair_batch
+        .positions_f32
+        .chunks_exact(3)
+        .any(|p| p[0] > 2.5 && p[2] > 1.2);
+    assert!(has_elevated_bottom, "intermediate landing must float at mid-height");
+}

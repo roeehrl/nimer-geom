@@ -406,6 +406,38 @@ fn add_oriented_box(
     fs.add_face_from_points(&[b3, b0, t0, t3], &[], m, tol);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn add_sloped_beam(
+    fs: &mut FaceSet,
+    p0: Point3,
+    p1: Point3,
+    half_w: f64,
+    half_h: f64,
+    mat: &str,
+) {
+    let dxy = Vec2::new(p1.x - p0.x, p1.y - p0.y);
+    let Some(dir) = dxy.normalized() else {
+        return;
+    };
+    let n = dir.perp_left().scale(half_w);
+    let a0 = p0 + Vec3::new(-n.x, -n.y, -half_h);
+    let a1 = p0 + Vec3::new(n.x, n.y, -half_h);
+    let a2 = p0 + Vec3::new(n.x, n.y, half_h);
+    let a3 = p0 + Vec3::new(-n.x, -n.y, half_h);
+    let b0 = p1 + Vec3::new(-n.x, -n.y, -half_h);
+    let b1 = p1 + Vec3::new(n.x, n.y, -half_h);
+    let b2 = p1 + Vec3::new(n.x, n.y, half_h);
+    let b3 = p1 + Vec3::new(-n.x, -n.y, half_h);
+    let m = Some(mat.to_string());
+    let tol = 1.0e-5;
+    fs.add_face_from_points(&[a3, a2, b2, b3], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a0, b0, b1, a1], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a0, a3, b3, b0], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a1, b1, b2, a2], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a0, a1, a2, a3], &[], m.clone(), tol);
+    fs.add_face_from_points(&[b0, b3, b2, b1], &[], m, tol);
+}
+
 fn fixture_primary_material_and_height(kind: &str) -> (&'static str, f64) {
     match kind {
         "bed_double" | "bed_single" => ("mat_furn_bed", 0.98),
@@ -785,12 +817,15 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
         }
     }
 
-    // 6. Parametric Stairs
+    // 6. Parametric Stairs (multi-flight, sloped waist soffit, intermediate landing, inner handrail)
     for stair in doc.building.stairs.values() {
         if let Some(sf) = storey_filter {
             if stair.storey != sf {
                 continue;
             }
+        }
+        if stair.flights.is_empty() {
+            continue;
         }
         let elev = doc
             .building
@@ -798,53 +833,222 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             .get(&stair.storey)
             .map(|s| s.elevation.value)
             .unwrap_or(0.0);
-        if let Some(flight) = stair.flights.first() {
-            if let Some(dir) = (flight.end - flight.start).normalized() {
-                let perp = dir.perp_left().scale(0.5 * flight.width_m);
-                let mut fs = FaceSet::new();
-                let n_steps = flight.risers.max(1);
-                let step_run = flight.start.distance(flight.end) / (n_steps as f64);
-                for s in 0..n_steps {
-                    let s0 = flight.start + dir.scale((s as f64) * step_run);
-                    let s1 = flight.start + dir.scale(((s + 1) as f64) * step_run);
-                    let profile = [s0 - perp, s1 - perp, s1 + perp, s0 + perp];
-                    if let Some((step_fs, _)) = FaceSet::make_extruded_polygon(
-                        &profile,
-                        &[],
-                        elev,
-                        ((s + 1) as f64) * stair.riser.value,
-                        Some("mat_stair".into()),
-                    ) {
-                        for face in step_fs.faces.values() {
-                            let pts: Vec<Point3> = face
-                                .outer_loop
-                                .iter()
-                                .map(|v| step_fs.vertices[v])
-                                .collect();
-                            fs.add_face_from_points(&pts, &[], face.front_material.clone(), 1.0e-5);
-                        }
-                    }
+        let total_risers: u32 = stair.flights.iter().map(|f| f.risers.max(1)).sum();
+        let target_rise = stair
+            .to_storey
+            .as_deref()
+            .and_then(|sid| doc.building.storeys.get(sid))
+            .map(|s| s.elevation.value - elev)
+            .filter(|r| *r > 0.5)
+            .unwrap_or_else(|| (total_risers as f64) * stair.riser.value);
+        let riser_h = (target_rise / (total_risers.max(1) as f64)).clamp(0.10, 0.25);
+        let waist = 0.16_f64;
+
+        let mut fs = FaceSet::new();
+        let mut cur_z = elev;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut push_fp = |p: Point2| {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        };
+
+        let n_flights = stair.flights.len();
+        let mut rendered_any = false;
+        for (idx, flight) in stair.flights.iter().enumerate() {
+            let run_len = flight.start.distance(flight.end);
+            if run_len < 0.20 {
+                continue;
+            }
+            let Some(dir) = (flight.end - flight.start).normalized() else {
+                continue;
+            };
+            rendered_any = true;
+            let fw = flight.width_m.clamp(0.60, 2.40);
+            let hw = 0.5 * fw;
+            let perp_unit = dir.perp_left();
+            let perp = perp_unit.scale(hw);
+            let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
+            let n_steps = flight.risers.max(1);
+            let step_run = run_len / (n_steps as f64);
+
+            for p in [
+                flight.start - perp,
+                flight.end - perp,
+                flight.end + perp,
+                flight.start + perp,
+            ] {
+                push_fp(p);
+            }
+
+            // Stepped flight with sloped waist soffit (first step grounds at elev)
+            for s in 0..n_steps {
+                let f_s = s as f64;
+                let s0 = flight.start + dir.scale(f_s * step_run);
+                let s1 = flight.start + dir.scale((f_s + 1.0) * step_run);
+                let mid = s0.midpoint(s1);
+                let step_z_top = cur_z + (f_s + 1.0) * riser_h;
+                let step_z_bot = if idx == 0 && s == 0 {
+                    elev
+                } else {
+                    (cur_z + f_s * riser_h - waist).max(elev)
+                };
+                let lx0 = -0.5 * step_run - if s > 0 { 0.01 } else { 0.0 };
+                let lx1 = 0.5 * step_run;
+                add_oriented_box(
+                    &mut fs,
+                    mid,
+                    rot_deg,
+                    lx0,
+                    lx1,
+                    -hw,
+                    hw,
+                    step_z_bot,
+                    step_z_top,
+                    "mat_stair",
+                );
+            }
+
+            let next_z = cur_z + (n_steps as f64) * riser_h;
+
+            // Inner handrail and posts (0.92 m above step nosings)
+            let inner_sign = if n_flights >= 2 {
+                let other_idx = if idx + 1 < n_flights { idx + 1 } else { idx - 1 };
+                let other = &stair.flights[other_idx];
+                let to_other = other.start.midpoint(other.end) - flight.start.midpoint(flight.end);
+                if perp_unit.dot(to_other) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
                 }
-                let fp = vec![
-                    flight.start - perp,
+            } else {
+                1.0
+            };
+            let rail_off = perp_unit.scale(inner_sign * (hw - 0.04));
+            let rail_h = 0.92;
+            let p_rail_a = flight.start + dir.scale(0.5 * step_run) + rail_off;
+            let p_rail_m = flight.start.midpoint(flight.end) + rail_off;
+            let p_rail_b = flight.end - dir.scale(0.5 * step_run) + rail_off;
+            let z_rail_a = cur_z + riser_h;
+            let z_rail_m = 0.5 * (cur_z + next_z);
+            let z_rail_b = next_z;
+            for (rp, rz) in [
+                (p_rail_a, z_rail_a),
+                (p_rail_m, z_rail_m),
+                (p_rail_b, z_rail_b),
+            ] {
+                add_oriented_box(
+                    &mut fs,
+                    rp,
+                    rot_deg,
+                    -0.025,
+                    0.025,
+                    -0.025,
+                    0.025,
+                    rz,
+                    rz + rail_h,
+                    "mat_railing",
+                );
+            }
+            add_sloped_beam(
+                &mut fs,
+                Point3::new(p_rail_a.x, p_rail_a.y, z_rail_a + rail_h),
+                Point3::new(p_rail_b.x, p_rail_b.y, z_rail_b + rail_h),
+                0.025,
+                0.025,
+                "mat_railing",
+            );
+
+            // Intermediate landing slab connecting this flight to the next flight
+            if idx + 1 < n_flights {
+                let next_fl = &stair.flights[idx + 1];
+                let next_fw = next_fl.width_m.clamp(0.60, 2.40);
+                let land_d = fw.max(next_fw).clamp(0.85, 1.30);
+                let dir_b = (next_fl.end - next_fl.start).normalized().unwrap_or(dir);
+                let perp_b = dir_b.perp_left().scale(0.5 * next_fw);
+                let corner_pts = [
                     flight.end - perp,
                     flight.end + perp,
-                    flight.start + perp,
+                    next_fl.start - perp_b,
+                    next_fl.start + perp_b,
                 ];
-                out.push(GeneratedBody {
-                    entity_id: stair.id.clone(),
-                    label: stair.label.clone(),
-                    kind: "stair".into(),
-                    storey_id: Some(stair.storey.clone()),
-                    default_material: "mat_stair".into(),
-                    source: format!("{:?}", stair.riser.source).to_lowercase(),
-                    locked: stair.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
-                    footprint: fp,
-                    base_z: elev,
-                    height_m: (n_steps as f64) * stair.riser.value,
-                    faces: fs,
-                });
+                let origin = flight.end;
+                let mut u_min = 0.0_f64;
+                let mut u_max = 0.0_f64;
+                let mut v_min = f64::INFINITY;
+                let mut v_max = f64::NEG_INFINITY;
+                for cp in corner_pts {
+                    let rel = cp - origin;
+                    let u = rel.dot(dir);
+                    let v = rel.dot(perp_unit);
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                }
+                if dir.dot(dir_b) < -0.5 {
+                    // U-turn / dog-leg: extend landing slab forward along +dir
+                    u_max = u_max.max(0.0) + land_d;
+                } else {
+                    if u_max - u_min < 0.85 {
+                        u_max = u_min + 0.85;
+                    }
+                    if v_max - v_min < 0.85 {
+                        let vc = 0.5 * (v_min + v_max);
+                        v_min = vc - 0.425;
+                        v_max = vc + 0.425;
+                    }
+                }
+                let l_pts = [
+                    origin + dir.scale(u_min) + perp_unit.scale(v_min),
+                    origin + dir.scale(u_max) + perp_unit.scale(v_min),
+                    origin + dir.scale(u_max) + perp_unit.scale(v_max),
+                    origin + dir.scale(u_min) + perp_unit.scale(v_max),
+                ];
+                for lp in l_pts {
+                    push_fp(lp);
+                }
+                add_oriented_box(
+                    &mut fs,
+                    origin,
+                    rot_deg,
+                    u_min,
+                    u_max,
+                    v_min,
+                    v_max,
+                    next_z - waist,
+                    next_z,
+                    "mat_stair",
+                );
             }
+
+            cur_z = next_z;
+        }
+
+        if rendered_any && min_x.is_finite() {
+            let fp = vec![
+                Point2::new(min_x, min_y),
+                Point2::new(max_x, min_y),
+                Point2::new(max_x, max_y),
+                Point2::new(min_x, max_y),
+            ];
+            out.push(GeneratedBody {
+                entity_id: stair.id.clone(),
+                label: stair.label.clone(),
+                kind: "stair".into(),
+                storey_id: Some(stair.storey.clone()),
+                default_material: "mat_stair".into(),
+                source: format!("{:?}", stair.riser.source).to_lowercase(),
+                locked: stair.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
+                footprint: fp,
+                base_z: elev,
+                height_m: (cur_z - elev).max(0.2),
+                faces: fs,
+            });
         }
     }
 
