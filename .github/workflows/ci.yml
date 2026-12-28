@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Tests & WASM Budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lint check (native + wasm feature)
+        run: cargo clippy --all-targets --features wasm -- -D warnings
+
+      - name: Run unit & integration test suite
+        run: cargo test --all-targets
+
+      - name: Build release CLI & verify schema bindings
+        run: |
+          cargo build --release --bin nimer-geom
+          ./target/release/nimer-geom registries > /dev/null
+
+      - name: Build release WebAssembly & enforce <= 500 KB gzipped budget
+        run: |
+          cargo build --release --target wasm32-unknown-unknown --features wasm
+          WASM_GZ_BYTES=$(gzip -9 -c target/wasm32-unknown-unknown/release/nimer_geom.wasm | wc -c)
+          echo "Compressed nimer_geom.wasm.gz size: ${WASM_GZ_BYTES} bytes"
+          if [ "${WASM_GZ_BYTES}" -gt 512000 ]; then
+            echo "ERROR: Compressed WASM (${WASM_GZ_BYTES} B) exceeds 500 KB (512000 B) budget!"
+            exit 1
+          fi

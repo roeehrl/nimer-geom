@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Build release CLI binary
+        run: cargo build --release --bin nimer-geom
+
+      - name: Compress binary
+        run: |
+          gzip -9 -c target/release/nimer-geom > nimer-geom-linux-${{ matrix.arch }}.gz
+          ls -lh nimer-geom-linux-${{ matrix.arch }}.gz
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimer-geom-linux-${{ matrix.arch }}
+          path: nimer-geom-linux-${{ matrix.arch }}.gz
+
+  build-wasm:
+    name: Build WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+
+      - name: Install wasm-bindgen-cli 0.2.130
+        run: |
+          curl -fsSL https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz --strip-components=1 -C /usr/local/bin wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen
+          wasm-bindgen --version
+
+      - name: Build release WASM package and enforce 500 KB gzip budget
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --features wasm --lib
+          WASM_FILE="target/wasm32-unknown-unknown/release/nimer_geom.wasm"
+          RAW_BYTES=$(wc -c < "$WASM_FILE")
+          GZ_BYTES=$(gzip -9 -c "$WASM_FILE" | wc -c)
+          echo "Raw WASM size: ${RAW_BYTES} bytes"
+          echo "Gzipped (-9) WASM size: ${GZ_BYTES} bytes"
+          if [ "$GZ_BYTES" -gt 512000 ]; then
+            echo "::error::Compressed WASM size (${GZ_BYTES} B) exceeds 500 KB (512000 B) budget!"
+            exit 1
+          fi
+          wasm-bindgen --target web --out-dir pkg "$WASM_FILE"
+          tar -czf nimer-geom-wasm.tar.gz pkg/
+          ls -lh nimer-geom-wasm.tar.gz
+
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimer-geom-wasm
+          path: nimer-geom-wasm.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-wasm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum nimer-geom-linux-amd64.gz nimer-geom-linux-arm64.gz nimer-geom-wasm.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/nimer-geom-linux-amd64.gz
+            dist/nimer-geom-linux-arm64.gz
+            dist/nimer-geom-wasm.tar.gz
+            dist/SHA256SUMS

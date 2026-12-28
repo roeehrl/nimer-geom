@@ -1,0 +1,39 @@
+[package]
+name = "nimer-geom"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "Exact 2D curve kernel, constraint solver, radial-edge 3D modeller, parametric building document, and clearance solver in Rust and WebAssembly"
+repository = "https://github.com/roeehrl/nimer-geom"
+readme = "README.md"
+keywords = ["cad", "geometry", "bim", "mesh", "wasm"]
+categories = ["mathematics", "science", "graphics", "wasm"]
+
+[lib]
+name = "nimer_geom"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "nimer-geom"
+path = "src/bin/nimer-geom.rs"
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+libm = "0.2"
+robust = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+uuid = { version = "1.10", default-features = false, features = ["v5", "serde", "std"] }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
