@@ -121,12 +121,90 @@ pub enum SmartRecipe {
     },
 }
 
+/// Serde helper for `BTreeMap<u32, V>` that also accepts stringified integer keys (`"1"`).
+/// Needed because `serde`'s internally-tagged enum buffering (`Op::UpsertShape` / `Op::RemoveShape`)
+/// hands JSON object keys to `BTreeMap`'s key deserializer via `visit_str` instead of a map-key
+/// deserializer (`serde-rs/serde#1183`).
+mod u32_btree_map {
+    use core::fmt;
+    use std::collections::BTreeMap;
+
+    use serde::de::{self, Deserializer, MapAccess, Visitor};
+    use serde::ser::Serializer;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct U32Key(u32);
+
+    impl<'de> Deserialize<'de> for U32Key {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct U32KeyVisitor;
+
+            impl Visitor<'_> for U32KeyVisitor {
+                type Value = U32Key;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a u32 integer or decimal u32 string key")
+                }
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    u32::try_from(v).map(U32Key).map_err(E::custom)
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    u32::try_from(v).map(U32Key).map_err(E::custom)
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    v.parse::<u32>().map(U32Key).map_err(E::custom)
+                }
+            }
+
+            deserializer.deserialize_any(U32KeyVisitor)
+        }
+    }
+
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &BTreeMap<u32, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u32, V>, D::Error> {
+        struct MapVisitor<V>(core::marker::PhantomData<V>);
+
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for MapVisitor<V> {
+            type Value = BTreeMap<u32, V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map with u32 keys (numeric or decimal string)")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = access.next_entry::<U32Key, V>()? {
+                    out.insert(k.0, v);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(MapVisitor(core::marker::PhantomData))
+    }
+}
+
 /// Weiler Radial-Edge 3D `FaceSet` supporting non-manifold edges, faces with holes,
 /// per-face UV projections, and analytic provenance.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FaceSet {
+    #[serde(with = "u32_btree_map")]
     pub vertices: BTreeMap<VertexId, Point3>,
+    #[serde(with = "u32_btree_map")]
     pub edges: BTreeMap<EdgeId, RadialEdge>,
+    #[serde(with = "u32_btree_map")]
     pub faces: BTreeMap<FaceId, PlanarFace>,
     next_vertex_id: VertexId,
     next_edge_id: EdgeId,
@@ -1886,4 +1964,64 @@ fn bsp_boolean(fs_a: &FaceSet, fs_b: &FaceSet, op: BooleanOp, tol: f64) -> FaceS
     }
     out.merge_coplanar_faces(eps);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::document::{CanonicalDocument, Units};
+    use crate::oplog::{AuthorKind, ExecutionContext, Transaction};
+    use crate::registries::CommandRegistry;
+    use crate::solver::{validate_five_gates, GateIntent};
+
+    #[test]
+    fn transaction_with_shape_ops_round_trips_and_validates_gates() {
+        let reg = CommandRegistry::new_with_builtins();
+        let base = CanonicalDocument::new(Units::M);
+        let ctx1 = ExecutionContext {
+            author_id: "user:test".to_string(),
+            author_kind: AuthorKind::User,
+            run_id: None,
+            sequence_hint: 1,
+        };
+        let (doc1, tx1) = reg
+            .execute(
+                &base,
+                "model3d.draw_on_face",
+                json!({
+                    "id": "shape-roundtrip",
+                    "points": [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]],
+                    "material": "plaster"
+                }),
+                &ctx1,
+            )
+            .expect("draw_on_face should succeed");
+        let ctx2 = ExecutionContext {
+            sequence_hint: 2,
+            ..ctx1
+        };
+        let (doc2, tx2) = reg
+            .execute(
+                &doc1,
+                "model3d.push_pull",
+                json!({ "shape_id": "shape-roundtrip", "face_id": 1, "distance": 0.5 }),
+                &ctx2,
+            )
+            .expect("push_pull should succeed");
+
+        let json_txs = serde_json::to_string(&vec![tx1, tx2]).expect("serialize txs");
+        let parsed: Vec<Transaction> =
+            serde_json::from_str(&json_txs).expect("deserialize txs with u32 FaceSet keys");
+        assert_eq!(parsed.len(), 2);
+
+        let intent = GateIntent {
+            target_finding_key: None,
+            allowed_scope_ids: None,
+            ai_decided_finding_keys: Vec::new(),
+            ai_reverified: false,
+        };
+        let report = validate_five_gates(&base, &doc2, &parsed, &intent);
+        assert!(report.all_passed, "expected gates pass: {:?}", report.gates);
+    }
 }
