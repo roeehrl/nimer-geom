@@ -33,7 +33,7 @@ impl Default for ReconstructOptions {
         Self {
             storey_id: None,
             min_wall_thickness_m: 0.06,
-            max_wall_thickness_m: 0.60,
+            max_wall_thickness_m: 0.45,
             default_wall_height_m: 2.70,
             has_structural_sheet: false,
             has_lower_storey_plan: false,
@@ -78,25 +78,35 @@ pub fn reconstruct_building(
         }
     });
 
-    // 1. Collect candidate wall lines in metres (ignoring dimension/text/annotation-only layers)
+    // 1. Collect candidate wall lines in metres (strictly excluding symbol blocks & non-wall layers)
     #[derive(Clone)]
     struct RawSeg {
         draft_id: Id,
         layer_name: String,
+        is_wall_layer: bool,
         line_m: Line2,
         used: bool,
     }
 
-    let mut raw_segs: Vec<RawSeg> = Vec::new();
+    let mut all_segs: Vec<RawSeg> = Vec::new();
+    let mut explicit_wall_seg_count = 0usize;
     for (id, rec) in &doc.drafting {
+        if rec
+            .ext
+            .get("symbol_block")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let layer_name = doc
             .layers
             .get(&rec.layer_id)
             .map(|l| l.name.clone())
             .unwrap_or_else(|| "0".into());
-        let ln_lower = layer_name.to_lowercase();
-        if ln_lower.contains("dim") || ln_lower.contains("text") || ln_lower.contains("מידות")
-        {
+        let ln_lower = layer_name.trim().to_lowercase();
+        let is_wall_layer = is_explicit_wall_layer(&ln_lower);
+        if !is_wall_layer && is_excluded_non_wall_layer(&ln_lower) {
             continue;
         }
         let scale_pt = |p: Point2| Point2::new(p.x * unit_scale, p.y * unit_scale).normalized();
@@ -106,9 +116,13 @@ pub fn reconstruct_building(
             } => {
                 let lm = Line2::new(scale_pt(l.start), scale_pt(l.end));
                 if lm.length() >= 0.25 {
-                    raw_segs.push(RawSeg {
+                    if is_wall_layer {
+                        explicit_wall_seg_count += 1;
+                    }
+                    all_segs.push(RawSeg {
                         draft_id: id.clone(),
                         layer_name,
+                        is_wall_layer,
                         line_m: lm,
                         used: false,
                     });
@@ -121,9 +135,13 @@ pub fn reconstruct_building(
                     if let Curve2::Line(l) = seg {
                         let lm = Line2::new(scale_pt(l.start), scale_pt(l.end));
                         if lm.length() >= 0.25 {
-                            raw_segs.push(RawSeg {
+                            if is_wall_layer {
+                                explicit_wall_seg_count += 1;
+                            }
+                            all_segs.push(RawSeg {
                                 draft_id: id.clone(),
                                 layer_name: layer_name.clone(),
+                                is_wall_layer,
                                 line_m: lm,
                                 used: false,
                             });
@@ -135,7 +153,17 @@ pub fn reconstruct_building(
         }
     }
 
+    let mut raw_segs: Vec<RawSeg> = if explicit_wall_seg_count >= 6 {
+        all_segs
+            .into_iter()
+            .filter(|s| s.is_wall_layer)
+            .collect()
+    } else {
+        all_segs
+    };
+
     // 2. Pair parallel opposing wall lines within `[min_wall_thickness_m, max_wall_thickness_m]`
+    //    with a bonus for matching layers so concrete pairs with concrete and block with block.
     let mut created_walls: Vec<(Wall, String)> = Vec::new();
     let mut unpaired_ids: Vec<Id> = Vec::new();
 
@@ -150,7 +178,7 @@ pub fn reconstruct_building(
         let norm_i = dir_i.perp_left();
         let len_i = li.length();
 
-        let mut best_match: Option<(usize, f64, f64, f64)> = None; // (j, thickness, overlap_start, overlap_end)
+        let mut best_match: Option<(usize, f64, f64, f64, f64)> = None; // (j, score, thickness, overlap_start, overlap_end)
         for (j, seg_j) in raw_segs.iter().enumerate().skip(i + 1) {
             if seg_j.used {
                 continue;
@@ -181,12 +209,18 @@ pub fn reconstruct_building(
             }
             let span_lo = s0.min(s1).min(0.0);
             let span_hi = s0.max(s1).max(len_i);
-            if best_match.as_ref().map(|b| thickness < b.1).unwrap_or(true) {
-                best_match = Some((j, thickness, span_lo, span_hi));
+            let layer_penalty = if raw_segs[i].layer_name == seg_j.layer_name {
+                0.0
+            } else {
+                0.12
+            };
+            let score = thickness + layer_penalty;
+            if best_match.as_ref().map(|b| score < b.1).unwrap_or(true) {
+                best_match = Some((j, score, thickness, span_lo, span_hi));
             }
         }
 
-        if let Some((j, thickness, span_lo, span_hi)) = best_match {
+        if let Some((j, _score, thickness, span_lo, span_hi)) = best_match {
             raw_segs[i].used = true;
             raw_segs[j].used = true;
             let signed_perp = (raw_segs[j].line_m.start - li.start).dot(norm_i);
@@ -230,6 +264,40 @@ pub fn reconstruct_building(
         }
     }
 
+    // 2b. Drop thin stone-veneer / cladding walls sitting directly against a structural wall
+    let structural_lines: Vec<Line2> = created_walls
+        .iter()
+        .filter(|(w, _)| w.thickness.value >= 0.15)
+        .filter_map(|(w, _)| w.primary_line())
+        .collect();
+    created_walls.retain(|(w, lname)| {
+        let low = lname.to_lowercase();
+        let is_veneer = low.contains("even")
+            || low.contains("stone")
+            || low.contains("אבן")
+            || low.contains("חיפוי");
+        if !is_veneer || w.thickness.value > 0.10 {
+            return true;
+        }
+        let Some(wl) = w.primary_line() else {
+            return true;
+        };
+        let Some(wdir) = wl.direction() else {
+            return true;
+        };
+        let mid = wl.start.midpoint(wl.end);
+        let dup_of_structural = structural_lines.iter().any(|sl| {
+            let Some(sdir) = sl.direction() else {
+                return false;
+            };
+            if wdir.cross(sdir).abs() > 0.08 {
+                return false;
+            }
+            sl.project(mid).1.distance(mid) <= 0.25
+        });
+        !dup_of_structural
+    });
+
     // 3. Heal L and T corner intersections between paired wall centerlines so room loops close tightly!
     heal_wall_centerline_corners(&mut created_walls);
 
@@ -241,15 +309,18 @@ pub fn reconstruct_building(
     }
     doc.recompute_wall_joins();
 
-    // 4. Host Openings & Place Sanitary Fixtures from `BlockInsert`s
+    // 4. Host Openings & Place Furniture / Sanitary Fixtures from `BlockInsert`s
     let mut openings_hosted = 0usize;
     let mut fixtures_placed = 0usize;
     struct ExtractedInsert {
         id: Id,
         block_name: String,
+        layer_name: String,
         pos: Point2,
         scale_xy: [f64; 2],
         rot_rad: f64,
+        oriented_size_m: Option<[f64; 2]>,
+        sub_blocks: Vec<String>,
         attrs: BTreeMap<String, String>,
     }
     let inserts: Vec<ExtractedInsert> = doc
@@ -262,14 +333,51 @@ pub fn reconstruct_building(
                 scale_xy,
                 rotation_rad,
                 attributes,
-            } => Some(ExtractedInsert {
-                id: id.clone(),
-                block_name: block_name.clone(),
-                pos: Point2::new(position.x * unit_scale, position.y * unit_scale).normalized(),
-                scale_xy: *scale_xy,
-                rot_rad: *rotation_rad,
-                attrs: attributes.clone(),
-            }),
+            } => {
+                let raw_pos =
+                    Point2::new(position.x * unit_scale, position.y * unit_scale).normalized();
+                let world_center = rec
+                    .ext
+                    .get("world_center_m")
+                    .and_then(|v| v.as_array())
+                    .filter(|arr| arr.len() >= 2)
+                    .and_then(|arr| Some(Point2::new(arr[0].as_f64()?, arr[1].as_f64()?).normalized()))
+                    .unwrap_or(raw_pos);
+                let oriented_size_m = rec
+                    .ext
+                    .get("oriented_size_m")
+                    .and_then(|v| v.as_array())
+                    .filter(|arr| arr.len() >= 2)
+                    .and_then(|arr| Some([arr[0].as_f64()?, arr[1].as_f64()?]));
+                let sub_blocks: Vec<String> = rec
+                    .ext
+                    .get("sub_blocks")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let layer_name = rec
+                    .ext
+                    .get("layer_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| doc.layers.get(&rec.layer_id).map(|l| l.name.clone()))
+                    .unwrap_or_else(|| "0".into());
+                Some(ExtractedInsert {
+                    id: id.clone(),
+                    block_name: block_name.clone(),
+                    layer_name,
+                    pos: world_center,
+                    scale_xy: *scale_xy,
+                    rot_rad: *rotation_rad,
+                    oriented_size_m,
+                    sub_blocks,
+                    attrs: attributes.clone(),
+                })
+            }
             _ => None,
         })
         .collect();
@@ -277,16 +385,31 @@ pub fn reconstruct_building(
     for ExtractedInsert {
         id: ins_id,
         block_name: bname,
+        layer_name,
         pos,
         scale_xy,
         rot_rad,
+        oriented_size_m,
+        sub_blocks,
         attrs,
     } in inserts
     {
         let lower = bname.to_lowercase();
-        if let Some(fix_kind) = classify_fixture_block(&lower) {
+        let layer_lower = layer_name.trim().to_lowercase();
+        let (w_m, d_m) = oriented_size_m
+            .map(|sz| (sz[0].abs(), sz[1].abs()))
+            .unwrap_or((0.60, 0.65));
+
+        if let Some(fix_kind) =
+            classify_fixture_block(&lower, &layer_lower, w_m, d_m, &sub_blocks)
+        {
             let fidx = doc.building.fixtures.len() + 1;
             let fid = deterministic_id(&format!("reconstruct:fixture:{ins_id}:{fidx}"));
+            let (fw, fd) = if oriented_size_m.is_some() {
+                (w_m.clamp(0.25, 4.5), d_m.clamp(0.12, 3.5))
+            } else {
+                default_fixture_size(fix_kind)
+            };
             doc.building.fixtures.insert(
                 fid.clone(),
                 Fixture {
@@ -297,25 +420,41 @@ pub fn reconstruct_building(
                     room: None,
                     position: pos,
                     rotation_deg: normalize_zero(rot_rad.to_degrees().rem_euclid(360.0)),
-                    width_m: 0.60,
-                    depth_m: 0.65,
+                    width_m: normalize_zero(fw),
+                    depth_m: normalize_zero(fd),
                 },
             );
             fixtures_placed += 1;
             continue;
         }
 
-        let op_kind = if lower.contains("door") || lower.contains("דלת") || lower.starts_with('d')
+        let op_kind = if layer_lower.contains("door")
+            || layer_lower.contains("דלת")
+            || layer_lower.starts_with("a-door")
+            || lower.contains("door")
+            || lower.contains("דלת")
+            || (lower.starts_with('d')
+                && lower.len() <= 4
+                && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
         {
             Some(OpeningKind::Door)
-        } else if lower.contains("win") || lower.contains("חלון") || lower.starts_with('w') {
+        } else if layer_lower.contains("win")
+            || layer_lower.contains("חלון")
+            || layer_lower.starts_with("a-win")
+            || layer_lower.starts_with("a-glaz")
+            || lower.contains("win")
+            || lower.contains("חלון")
+            || (lower.starts_with('w')
+                && lower.len() <= 4
+                && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
+        {
             Some(OpeningKind::Window)
         } else {
             None
         };
 
         if let Some(kind) = op_kind {
-            // Find closest host wall on this storey within 0.50m
+            // Find closest host wall on this storey within 0.65m
             let mut best_host: Option<(Id, f64, f64)> = None;
             for (wid, w) in &doc.building.walls {
                 if w.storey != storey_id {
@@ -324,7 +463,7 @@ pub fn reconstruct_building(
                 if let Some(l) = w.primary_line() {
                     let (t, proj) = l.project(pos);
                     let d = proj.distance(pos);
-                    if d <= w.thickness.value + 0.35
+                    if d <= w.thickness.value + 0.45
                         && best_host.as_ref().map(|b| d < b.2).unwrap_or(true)
                     {
                         best_host = Some((wid.clone(), t * l.length(), d));
@@ -337,7 +476,18 @@ pub fn reconstruct_building(
                     .or_else(|| attrs.get("רוחב"))
                     .and_then(|s| s.parse::<f64>().ok())
                     .map(|v| if v > 10.0 { v * 0.01 } else { v })
-                    .unwrap_or_else(|| (scale_xy[0].abs() * unit_scale).clamp(0.60, 2.40));
+                    .or_else(|| parse_trailing_width_cm(&bname))
+                    .unwrap_or_else(|| {
+                        if let Some([ow, od]) = oriented_size_m {
+                            if kind == OpeningKind::Window {
+                                ow.abs().max(od.abs()).clamp(0.45, 4.50)
+                            } else {
+                                ow.abs().min(od.abs()).clamp(0.65, 1.40)
+                            }
+                        } else {
+                            (scale_xy[0].abs() * unit_scale).clamp(0.60, 2.40)
+                        }
+                    });
                 // Clear width ONLY if explicitly stated in attributes!
                 let clear_w = attrs
                     .get("CLEAR_WIDTH")
@@ -348,6 +498,7 @@ pub fn reconstruct_building(
                     || lower.contains("blast")
                     || lower.contains("הדף")
                     || lower.contains("ממד");
+                let is_sliding_glazing = kind == OpeningKind::Window && nominal_w >= 1.80;
 
                 let (center, rot_deg) =
                     doc.building.walls[&host_id].point_and_angle_at_offset(offset_m);
@@ -368,11 +519,17 @@ pub fn reconstruct_building(
                         clear_width: clear_w,
                         height: Val::from_default(if kind == OpeningKind::Door {
                             2.10
+                        } else if is_sliding_glazing {
+                            2.15
                         } else {
                             1.20
                         }),
                         sill: Val::from_default(if kind == OpeningKind::Window {
-                            1.00
+                            if is_sliding_glazing {
+                                0.05
+                            } else {
+                                1.00
+                            }
                         } else {
                             0.0
                         }),
@@ -639,20 +796,203 @@ fn heal_wall_centerline_corners(walls: &mut [(Wall, String)]) {
     }
 }
 
-fn classify_fixture_block(lower: &str) -> Option<&'static str> {
-    if lower.contains("basin") || lower.contains("sink") || lower.contains("כיור") {
-        Some("basin")
-    } else if lower.contains("wc") || lower.contains("toilet") || lower.contains("אסלה") {
-        Some("wc")
-    } else if lower.contains("shower") || lower.contains("מקלחת") {
-        Some("shower")
-    } else if lower.contains("bath") || lower.contains("tub") || lower.contains("אמבט") {
-        Some("bath")
-    } else if lower.contains("washer") || lower.contains("כביסה") {
-        Some("washer")
-    } else {
-        None
+fn is_explicit_wall_layer(ln_lower: &str) -> bool {
+    ln_lower == "w"
+        || ln_lower.starts_with("w-")
+        || ln_lower.starts_with("w_")
+        || ln_lower.contains("wall")
+        || ln_lower.contains("קיר")
+        || ln_lower.contains("a-conc")
+        || ln_lower.contains("a-block")
+        || ln_lower.contains("conc")
+        || ln_lower.contains("בטון")
+        || ln_lower.contains("בלוק")
+        || ln_lower.contains("ממד")
+        || ln_lower.contains("mamad")
+        || ln_lower.contains("100d")
+}
+
+fn is_excluded_non_wall_layer(ln_lower: &str) -> bool {
+    const EXCLUDE: &[&str] = &[
+        "dim", "מידות", "text", "טקסט", "anno", "note", "furn", "ריהוט", "sanit", "סניטר",
+        "kitch", "מטבח", "door", "דלת", "win", "חלון", "glaz", "open", "פתח", "maake", "מעקה",
+        "rail", "rizuf", "ריצוף", "tile", "area", "שטח", "m2", "m3", "m4", "drain", "ניקוז",
+        "inst", "plumb", "elec", "חשמל", "hu", "hvac", "מיזוג", "gas", "גז", "hatch", "הריסה",
+        "demo", "grid", "axis", "ציר", "symb", "border", "title", "defpoints", "user", "hid",
+        "סקיצה", "garbich", "xref",
+    ];
+    EXCLUDE.iter().any(|tok| ln_lower.contains(tok))
+}
+
+fn parse_trailing_width_cm(name: &str) -> Option<f64> {
+    let digits: String = name
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.len() >= 2 && digits.len() <= 3 {
+        let v = digits.parse::<f64>().ok()?;
+        if (50.0..=320.0).contains(&v) {
+            return Some(v * 0.01);
+        }
     }
+    None
+}
+
+fn default_fixture_size(kind: &str) -> (f64, f64) {
+    match kind {
+        "bed_double" => (2.00, 1.60),
+        "bed_single" => (1.90, 0.90),
+        "wardrobe" => (1.80, 0.60),
+        "sofa" => (2.05, 0.85),
+        "armchair" => (0.90, 0.85),
+        "tv" => (1.20, 0.12),
+        "media_console" => (1.80, 0.42),
+        "coffee_table" => (1.10, 0.65),
+        "dining_table" => (1.40, 0.85),
+        "desk" => (1.20, 0.60),
+        "refrigerator" => (0.80, 0.80),
+        "stove" => (0.60, 0.60),
+        "kitchen_sink" => (0.60, 0.50),
+        "kitchen_counter" | "laundry_counter" => (1.80, 0.60),
+        "bath" => (1.70, 0.70),
+        "shower" => (0.90, 0.90),
+        "vanity_sink" => (0.90, 0.55),
+        "basin" => (0.55, 0.45),
+        "wc" => (0.40, 0.68),
+        "washer" => (0.60, 0.60),
+        "rug" => (2.40, 1.70),
+        _ => (0.60, 0.65),
+    }
+}
+
+fn classify_fixture_block(
+    lower: &str,
+    layer_lower: &str,
+    w_m: f64,
+    d_m: f64,
+    sub_blocks: &[String],
+) -> Option<&'static str> {
+    if lower.contains("kolav") || lower.contains("קולב") {
+        return None;
+    }
+    if sub_blocks
+        .iter()
+        .any(|s| s.contains("kolav") || s.contains("קולב"))
+        || lower.contains("wardrobe")
+        || lower.contains("closet")
+        || lower.contains("ארון")
+    {
+        return Some("wardrobe");
+    }
+    if lower.contains("bed") || lower.contains("מיטה") {
+        return if w_m.min(d_m) >= 1.25 {
+            Some("bed_double")
+        } else {
+            Some("bed_single")
+        };
+    }
+    if lower.contains("sofa") || lower.contains("couch") || lower.contains("ספה") {
+        return Some("sofa");
+    }
+    if lower.contains("armchair") || lower.contains("כורסא") {
+        return Some("armchair");
+    }
+    if lower.contains("plasma")
+        || lower.contains("פלסמה")
+        || lower.contains("פלזמה")
+        || lower.contains("מסך")
+        || lower.contains("טלוויזיה")
+        || lower.contains("screen")
+        || lower == "tv"
+        || lower.starts_with("tv-")
+        || lower.starts_with("tv_")
+    {
+        return Some("tv");
+    }
+    if lower.contains("refrigerator") || lower.contains("fridge") || lower.contains("מקרר") {
+        return Some("refrigerator");
+    }
+    if lower.contains("stove")
+        || lower.contains("cooktop")
+        || lower.contains("oven")
+        || lower.contains("כיריים")
+        || lower.contains("תנור")
+    {
+        return Some("stove");
+    }
+    if lower.contains("מטבח") || lower.contains("kitch") {
+        return if w_m.max(d_m) <= 1.0 {
+            Some("kitchen_sink")
+        } else {
+            Some("kitchen_counter")
+        };
+    }
+    if lower.contains("table") || lower.contains("שולחן") || lower.contains("t120") {
+        return if w_m.max(d_m) <= 1.15 && w_m.min(d_m) <= 0.72 {
+            Some("coffee_table")
+        } else {
+            Some("dining_table")
+        };
+    }
+    if lower.contains("desk") || lower.contains("מכתבה") {
+        return Some("desk");
+    }
+    if lower.contains("wc") || lower.contains("toilet") || lower.contains("אסלה") {
+        return Some("wc");
+    }
+    if lower.contains("shower") || lower.contains("מקלחת") {
+        return Some("shower");
+    }
+    if lower.contains("bath") || lower.contains("tub") || lower.contains("אמבט") {
+        return Some("bath");
+    }
+    if lower.contains("washer")
+        || lower.contains("washing")
+        || lower.contains("כביסה")
+        || lower.contains("מ_א_")
+        || lower.contains("מ.כ")
+    {
+        return Some("washer");
+    }
+    if lower.contains("basin") || lower.contains("sink") || lower.contains("כיור") {
+        return if w_m.max(d_m) >= 0.72 {
+            Some("vanity_sink")
+        } else {
+            Some("basin")
+        };
+    }
+    // Anonymous `*U*` blocks on known fixture/furniture layers
+    if layer_lower.contains("sanit") || layer_lower.contains("סניטר") {
+        let hi = w_m.max(d_m);
+        let lo = w_m.min(d_m);
+        if hi >= 1.60 && lo >= 0.45 && lo <= 1.0 {
+            return Some("laundry_counter");
+        }
+        if (0.70..=1.60).contains(&hi) && (0.45..=0.95).contains(&lo) {
+            return Some("vanity_sink");
+        }
+        if (0.80..=1.35).contains(&hi) && (0.80..=1.35).contains(&lo) {
+            return Some("shower");
+        }
+    }
+    if layer_lower.contains("furn") || layer_lower.contains("ריהוט") {
+        let hi = w_m.max(d_m);
+        let lo = w_m.min(d_m);
+        if (1.20..=3.20).contains(&hi) && (0.48..=0.72).contains(&lo) {
+            return Some("wardrobe");
+        }
+        if (1.85..=2.35).contains(&hi) && (1.35..=2.15).contains(&lo) {
+            return Some("bed_double");
+        }
+        if (1.80..=2.15).contains(&hi) && (0.80..=1.20).contains(&lo) {
+            return Some("bed_single");
+        }
+    }
+    None
 }
 
 pub fn classify_room_name_and_fixtures(
