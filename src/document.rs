@@ -621,6 +621,8 @@ pub struct Slab {
     pub storey: Id,
     pub outline: Vec<Curve2>,
     pub thickness: Val<f64>,
+    #[serde(default)]
+    pub top_offset: f64,
     pub holes: Vec<Vec<Curve2>>,
     pub refs: Vec<Ref>,
     pub lock: Option<Lock>,
@@ -694,6 +696,10 @@ pub struct Fixture {
     pub rotation_deg: f64,
     pub width_m: f64,
     pub depth_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_m: Option<f64>,
+    #[serde(default)]
+    pub sill_m: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

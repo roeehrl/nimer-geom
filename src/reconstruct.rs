@@ -418,6 +418,8 @@ pub fn reconstruct_building(
                     rotation_deg: normalize_zero(rot_rad.to_degrees().rem_euclid(360.0)),
                     width_m: normalize_zero(fw),
                     depth_m: normalize_zero(fd),
+                    height_m: None,
+                    sill_m: 0.0,
                 },
             );
             fixtures_placed += 1;

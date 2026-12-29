@@ -4597,6 +4597,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
                     storey,
                     outline: vec![Curve2::Polyline(Polyline2::from_points(&pts, true))],
                     thickness: Val::from_user(opt_f64(p, "thickness_m").unwrap_or(0.20)),
+                    top_offset: 0.0,
                     holes,
                     refs: Vec::new(),
                     lock: None,

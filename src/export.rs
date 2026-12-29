@@ -440,23 +440,26 @@ fn add_sloped_beam(fs: &mut FaceSet, p0: Point3, p1: Point3, half_w: f64, half_h
 
 fn fixture_primary_material_and_height(kind: &str) -> (&'static str, f64) {
     match kind {
-        "bed_double" | "bed_single" => ("mat_furn_bed", 0.98),
+        "bed_double" | "bed_single" | "bed" => ("mat_furn_bed", 0.98),
         "sofa" | "armchair" => ("mat_furn_fabric", 0.82),
+        "chair" => ("mat_furn_fabric", 0.86),
         "tv" => ("mat_tv_screen", 1.18),
         "media_console" => ("mat_furn_wood", 0.46),
-        "coffee_table" => ("mat_furn_wood", 0.42),
-        "dining_table" | "desk" => ("mat_furn_wood", 0.75),
+        "coffee_table" | "coffee_table_round" => ("mat_furn_wood", 0.42),
+        "dining_table" | "desk" | "table" => ("mat_furn_wood", 0.75),
         "rug" => ("mat_furn_rug", 0.015),
-        "wardrobe" => ("mat_furn_wood", 2.15),
+        "wardrobe" | "cabinet" => ("mat_furn_wood", 2.15),
         "kitchen_counter" | "laundry_counter" => ("mat_kitchen_cabinet", 0.90),
         "kitchen_sink" => ("mat_appliance_steel", 0.91),
         "stove" => ("mat_tv_screen", 0.92),
         "refrigerator" => ("mat_appliance_steel", 1.82),
-        "wc" => ("mat_sanitary_porcelain", 0.78),
+        "wc" | "toilet" => ("mat_sanitary_porcelain", 0.78),
         "bath" => ("mat_sanitary_porcelain", 0.55),
-        "basin" | "vanity_sink" => ("mat_sanitary_porcelain", 0.88),
+        "basin" | "vanity_sink" | "sink" => ("mat_sanitary_porcelain", 0.88),
         "washer" => ("mat_sanitary_porcelain", 0.85),
         "shower" => ("mat_glass", 1.95),
+        "column" | "beam" => ("mat_wall_structural", 3.0),
+        "facade_panel" | "mullion" => ("mat_facade_dark", 1.2),
         _ => ("mat_furn_wood", 0.75),
     }
 }
@@ -465,11 +468,122 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
     let mut fs = FaceSet::new();
     let c = fx.position;
     let rot = fx.rotation_deg;
-    let hw = (fx.width_m * 0.5).max(0.12);
+    let hw = (fx.width_m * 0.5).max(0.06);
     let hd = (fx.depth_m * 0.5).max(0.06);
+    let fz0 = elev + fx.sill_m;
 
     match fx.kind.as_str() {
-        "bed_double" | "bed_single" => {
+        "column" | "beam" => {
+            let h = fx.height_m.unwrap_or(3.0).max(0.25);
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                fz0,
+                fz0 + h,
+                "mat_wall_structural",
+            );
+        }
+        "facade_panel" | "mullion" => {
+            let h = fx.height_m.unwrap_or(1.20).max(0.15);
+            let mat = if fx.kind == "mullion" {
+                "mat_window_frame"
+            } else {
+                "mat_facade_dark"
+            };
+            add_oriented_box(&mut fs, c, rot, -hw, hw, -hd, hd, fz0, fz0 + h, mat);
+        }
+        "coffee_table_round" => {
+            let r = hw.min(hd).max(0.22);
+            let h = fx.height_m.unwrap_or(0.38).clamp(0.28, 0.55);
+            let segs = 16usize;
+            let ring: Vec<Point2> = (0..segs)
+                .map(|i| {
+                    let ang = (i as f64) * (core::f64::consts::TAU / segs as f64);
+                    Point2::new(c.x + r * d_cos(ang), c.y + r * d_sin(ang))
+                })
+                .collect();
+            if let Some((top_fs, _)) = FaceSet::make_extruded_polygon(
+                &ring,
+                &[],
+                fz0 + h - 0.04,
+                0.04,
+                Some("mat_furn_wood".into()),
+            ) {
+                for face in top_fs.faces.values() {
+                    let pts: Vec<Point3> =
+                        face.outer_loop.iter().map(|v| top_fs.vertices[v]).collect();
+                    fs.add_face_from_points(&pts, &[], Some("mat_furn_wood".into()), 1.0e-5);
+                }
+            }
+            let lo = r * 0.55;
+            for sx in [-lo, lo] {
+                for sy in [-lo, lo] {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot,
+                        sx - 0.025,
+                        sx + 0.025,
+                        sy - 0.025,
+                        sy + 0.025,
+                        fz0,
+                        fz0 + h - 0.04,
+                        "mat_furn_wood",
+                    );
+                }
+            }
+        }
+        "chair" => {
+            let seat_z = fz0 + 0.45;
+            let back_h = fx.height_m.unwrap_or(0.86).clamp(0.72, 1.05);
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                seat_z - 0.05,
+                seat_z,
+                "mat_furn_fabric",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                -hw + 0.06,
+                -hd,
+                hd,
+                seat_z,
+                fz0 + back_h,
+                "mat_furn_fabric",
+            );
+            let leg = 0.04;
+            for (lx0, lx1) in [(-hw + 0.02, -hw + 0.02 + leg), (hw - 0.02 - leg, hw - 0.02)] {
+                for (ly0, ly1) in [(-hd + 0.02, -hd + 0.02 + leg), (hd - 0.02 - leg, hd - 0.02)] {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot,
+                        lx0,
+                        lx1,
+                        ly0,
+                        ly1,
+                        fz0,
+                        seat_z - 0.05,
+                        "mat_furn_wood",
+                    );
+                }
+            }
+        }
+        "bed_double" | "bed_single" | "bed" => {
             // Wooden base frame, headboard at -X, white mattress, and 1 or 2 pillows
             add_oriented_box(
                 &mut fs,
@@ -755,30 +869,83 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             );
         }
         "kitchen_counter" | "laundry_counter" => {
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                hw,
-                -hd,
-                hd,
-                elev,
-                elev + 0.86,
-                "mat_kitchen_cabinet",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw - 0.01,
-                hw + 0.01,
-                -hd - 0.01,
-                hd + 0.01,
-                elev + 0.86,
-                elev + 0.90,
-                "mat_kitchen_counter",
-            );
+            if fx.width_m > 1.35 && fx.depth_m > 1.35 {
+                let d_wing = 0.62_f64.min(fx.width_m * 0.45).min(fx.depth_m * 0.45);
+                // L-shaped kitchen: rear wing along -Y and side wing along -X.
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -hw,
+                    hw,
+                    -hd,
+                    -hd + d_wing,
+                    fz0,
+                    fz0 + 0.86,
+                    "mat_kitchen_cabinet",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -hw - 0.01,
+                    hw + 0.01,
+                    -hd - 0.01,
+                    -hd + d_wing + 0.01,
+                    fz0 + 0.86,
+                    fz0 + 0.90,
+                    "mat_kitchen_counter",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -hw,
+                    -hw + d_wing,
+                    -hd + d_wing,
+                    hd,
+                    fz0,
+                    fz0 + 0.86,
+                    "mat_kitchen_cabinet",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -hw - 0.01,
+                    -hw + d_wing + 0.01,
+                    -hd + d_wing,
+                    hd + 0.01,
+                    fz0 + 0.86,
+                    fz0 + 0.90,
+                    "mat_kitchen_counter",
+                );
+            } else {
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -hw,
+                    hw,
+                    -hd,
+                    hd,
+                    fz0,
+                    fz0 + 0.86,
+                    "mat_kitchen_cabinet",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -hw - 0.01,
+                    hw + 0.01,
+                    -hd - 0.01,
+                    hd + 0.01,
+                    fz0 + 0.86,
+                    fz0 + 0.90,
+                    "mat_kitchen_counter",
+                );
+            }
         }
         "kitchen_sink" => {
             add_oriented_box(
@@ -840,7 +1007,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 "mat_appliance_steel",
             );
         }
-        "wc" => {
+        "wc" | "toilet" => {
             add_oriented_box(
                 &mut fs,
                 c,
@@ -929,7 +1096,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 "mat_sanitary_porcelain",
             );
         }
-        "basin" | "vanity_sink" => {
+        "basin" | "vanity_sink" | "sink" => {
             add_oriented_box(
                 &mut fs,
                 c,
@@ -1340,15 +1507,22 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                 .filter(|pts| pts.len() >= 3)
                 .collect();
             let lab_up = slab.label.to_uppercase();
-            let mat = if lab_up.contains("BALC") || lab_up.contains("RIZUF") {
+            let mat = if lab_up.contains("GRASS")
+                || lab_up.contains("EARTH")
+                || slab.label.contains("דשא")
+                || slab.label.contains("גינה")
+            {
+                "mat_landscape_green"
+            } else if lab_up.contains("BALC") || lab_up.contains("RIZUF") {
                 "mat_balcony_tile"
             } else {
                 "mat_slab"
             };
+            let z_bot = elev + slab.top_offset - slab.thickness.value;
             if let Some((fs, _)) = FaceSet::make_extruded_polygon(
                 &outer_pts,
                 &hole_pts,
-                elev - slab.thickness.value,
+                z_bot,
                 slab.thickness.value,
                 Some(mat.into()),
             ) {
@@ -1361,7 +1535,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                     source: format!("{:?}", slab.thickness.source).to_lowercase(),
                     locked: slab.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
                     footprint: outer_pts,
-                    base_z: elev - slab.thickness.value,
+                    base_z: z_bot,
                     height_m: slab.thickness.value,
                     faces: fs,
                 });
@@ -1750,8 +1924,9 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             .map(|s| s.elevation.value)
             .unwrap_or(0.0);
         let fs = synthesize_fixture_faceset(fx, elev);
-        let (default_mat, h) = fixture_primary_material_and_height(&fx.kind);
-        let hw = (fx.width_m * 0.5).max(0.12);
+        let (default_mat, default_h) = fixture_primary_material_and_height(&fx.kind);
+        let h = fx.height_m.unwrap_or(default_h);
+        let hw = (fx.width_m * 0.5).max(0.06);
         let hd = (fx.depth_m * 0.5).max(0.06);
         out.push(GeneratedBody {
             entity_id: fx.id.clone(),
@@ -1762,7 +1937,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             source: "drawing".into(),
             locked: false,
             footprint: oriented_rect_points(fx.position, fx.rotation_deg, -hw, hw, -hd, hd),
-            base_z: elev,
+            base_z: elev + fx.sill_m,
             height_m: h,
             faces: fs,
         });
