@@ -1,0 +1,6 @@
+/target
+/pkg
+**/*.rs.bk
+*.wasm
+*.wasm.gz
+.DS_Store

@@ -1,0 +1,2549 @@
+//! Display-List Buffer Compiler, Binary GLB (`glTF 2.0` with Z-up -> Y-up
+//! transform in the exporter), Wavefront OBJ, Binary STL, and `measure.Model`
+//! JSON Projector.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::document::{
+    CanonicalDocument, DraftingGeometry, Fixture, Id, OpeningKind, Wall, WallRole,
+};
+use crate::kernel2d::Curve2;
+use crate::math::{
+    d_cos, d_sin, normalize_zero, point_in_polygon, BBox3, Point2, Point3, Vec2, Vec3,
+};
+use crate::radial3d::FaceSet;
+
+// ---------------------------------------------------------------------------
+// 1. DisplayList Compiler
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArcDraw2D {
+    pub center: [f32; 2],
+    pub radius: f32,
+    pub start_angle: f32,
+    pub end_angle: f32,
+    pub ccw: bool,
+    pub pick_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlyphRun2D {
+    pub position: [f32; 2],
+    pub height: f32,
+    pub rotation_rad: f32,
+    pub text: String,
+    pub pick_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Batch2D {
+    pub layer_id: Id,
+    pub style: String,
+    /// Flat `[x0, y0, x1, y1, ...]` segment buffer.
+    pub lines_xy: Vec<f32>,
+    pub line_colors: Vec<[u8; 4]>,
+    pub line_widths: Vec<f32>,
+    pub dash_params: [f32; 2],
+    pub arcs: Vec<ArcDraw2D>,
+    pub triangles_xy: Vec<f32>,
+    pub triangle_colors: Vec<[u8; 4]>,
+    pub glyphs: Vec<GlyphRun2D>,
+    pub pick_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Batch3D {
+    pub storey_id: Option<Id>,
+    pub material_id: String,
+    pub positions_f32: Vec<f32>,
+    pub normals_f32: Vec<f32>,
+    pub uvs_f32: Vec<f32>,
+    pub indices_u32: Vec<u32>,
+    pub edge_indices_u32: Vec<u32>,
+    pub pick_ids_u32: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementIndexEntry {
+    pub pick_id: u32,
+    pub entity_id: Id,
+    pub label: String,
+    pub kind: String,
+    pub storey_id: Option<Id>,
+    pub bbox: BBox3,
+    pub source: String,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub footprint: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub base_z: f64,
+    #[serde(default)]
+    pub height_m: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub material_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayList {
+    pub version_hash: String,
+    pub bounds: BBox3,
+    pub batches_2d: Vec<Batch2D>,
+    pub batches_3d: Vec<Batch3D>,
+    pub elements: Vec<ElementIndexEntry>,
+}
+
+/// Synthesizes parametric 3D `FaceSet` bodies for all building elements (`Wall` with hosted
+/// `Opening` cutouts!, `Slab` with holes, `Roof`, `Stair`) alongside user `FreeShape`s and
+/// `ComponentInstance`s, and compiles both 2D and 3D GPU batches into a `DisplayList`.
+pub fn compile_display_list(doc: &CanonicalDocument) -> DisplayList {
+    let mut elements: Vec<ElementIndexEntry> = Vec::new();
+    let mut batches_2d_map: BTreeMap<(Id, String), Batch2D> = BTreeMap::new();
+    let mut batches_3d_map: BTreeMap<(Option<Id>, String), Batch3D> = BTreeMap::new();
+    let mut global_bounds = BBox3::empty();
+    let mut next_pick_id: u32 = 1;
+
+    // --- 2D Drafting Batches ---
+    for (did, rec) in &doc.drafting {
+        let pick_id = next_pick_id;
+        next_pick_id += 1;
+        let layer = doc.layers.get(&rec.layer_id);
+        if let Some(l) = layer {
+            if !l.visible || l.frozen {
+                continue;
+            }
+        }
+        let color = layer.map(|l| l.color_rgba).unwrap_or([255, 255, 255, 255]);
+        let width = layer.map(|l| l.line_weight_mm as f32).unwrap_or(0.25);
+        let style = layer
+            .map(|l| l.linetype.clone())
+            .unwrap_or_else(|| "CONTINUOUS".into());
+
+        let batch = batches_2d_map
+            .entry((rec.layer_id.clone(), style.clone()))
+            .or_insert_with(|| Batch2D {
+                layer_id: rec.layer_id.clone(),
+                style,
+                lines_xy: Vec::new(),
+                line_colors: Vec::new(),
+                line_widths: Vec::new(),
+                dash_params: [0.0, 0.0],
+                arcs: Vec::new(),
+                triangles_xy: Vec::new(),
+                triangle_colors: Vec::new(),
+                glyphs: Vec::new(),
+                pick_ids: Vec::new(),
+            });
+
+        let mut e_bounds = BBox3::empty();
+        let push_curve = |c: &Curve2, b: &mut Batch2D, eb: &mut BBox3| match c {
+            Curve2::Arc(a) => {
+                let bb = a.bbox();
+                eb.include_point(Point3::new(bb.min.x, bb.min.y, 0.0));
+                eb.include_point(Point3::new(bb.max.x, bb.max.y, 0.0));
+                b.arcs.push(ArcDraw2D {
+                    center: [a.center.x as f32, a.center.y as f32],
+                    radius: a.radius as f32,
+                    start_angle: a.start_angle as f32,
+                    end_angle: a.end_angle as f32,
+                    ccw: a.ccw,
+                    pick_id,
+                });
+            }
+            Curve2::Circle(ci) => {
+                let bb = ci.bbox();
+                eb.include_point(Point3::new(bb.min.x, bb.min.y, 0.0));
+                eb.include_point(Point3::new(bb.max.x, bb.max.y, 0.0));
+                b.arcs.push(ArcDraw2D {
+                    center: [ci.center.x as f32, ci.center.y as f32],
+                    radius: ci.radius as f32,
+                    start_angle: 0.0,
+                    end_angle: core::f32::consts::TAU,
+                    ccw: true,
+                    pick_id,
+                });
+            }
+            _ => {
+                let pts = c.tessellate(0.01);
+                for w in pts.windows(2) {
+                    eb.include_point(Point3::new(w[0].x, w[0].y, 0.0));
+                    eb.include_point(Point3::new(w[1].x, w[1].y, 0.0));
+                    b.lines_xy.extend_from_slice(&[
+                        w[0].x as f32,
+                        w[0].y as f32,
+                        w[1].x as f32,
+                        w[1].y as f32,
+                    ]);
+                    b.line_colors.push(color);
+                    b.line_widths.push(width);
+                    b.pick_ids.push(pick_id);
+                }
+            }
+        };
+
+        match &rec.geometry {
+            DraftingGeometry::Line { curve }
+            | DraftingGeometry::Polyline { curve }
+            | DraftingGeometry::Arc { curve }
+            | DraftingGeometry::Circle { curve }
+            | DraftingGeometry::Ellipse { curve }
+            | DraftingGeometry::NurbsSpline { curve } => {
+                push_curve(curve, batch, &mut e_bounds);
+            }
+            DraftingGeometry::Text {
+                position,
+                height,
+                rotation_rad,
+                raw_text,
+                ..
+            }
+            | DraftingGeometry::MText {
+                position,
+                height,
+                rotation_rad,
+                raw_text,
+                ..
+            } => {
+                e_bounds.include_point(Point3::new(position.x, position.y, 0.0));
+                batch.glyphs.push(GlyphRun2D {
+                    position: [position.x as f32, position.y as f32],
+                    height: *height as f32,
+                    rotation_rad: *rotation_rad as f32,
+                    text: raw_text.clone(),
+                    pick_id,
+                });
+            }
+            DraftingGeometry::Dimension { p1, p2, .. } => {
+                e_bounds.include_point(Point3::new(p1.x, p1.y, 0.0));
+                e_bounds.include_point(Point3::new(p2.x, p2.y, 0.0));
+                batch.lines_xy.extend_from_slice(&[
+                    p1.x as f32,
+                    p1.y as f32,
+                    p2.x as f32,
+                    p2.y as f32,
+                ]);
+                batch.line_colors.push(color);
+                batch.line_widths.push(width);
+                batch.pick_ids.push(pick_id);
+            }
+            DraftingGeometry::UnknownOpaque {
+                proxy_lines, bbox, ..
+            } => {
+                if let Some([bmin, bmax]) = bbox {
+                    e_bounds.include_point(*bmin);
+                    e_bounds.include_point(*bmax);
+                }
+                for l in proxy_lines {
+                    e_bounds.include_point(Point3::new(l.start.x, l.start.y, 0.0));
+                    e_bounds.include_point(Point3::new(l.end.x, l.end.y, 0.0));
+                    batch.lines_xy.extend_from_slice(&[
+                        l.start.x as f32,
+                        l.start.y as f32,
+                        l.end.x as f32,
+                        l.end.y as f32,
+                    ]);
+                    batch.line_colors.push([180, 180, 180, 255]);
+                    batch.line_widths.push(width);
+                    batch.pick_ids.push(pick_id);
+                }
+            }
+            _ => {}
+        }
+
+        let fin_box = e_bounds.finalize_or_zero();
+        if e_bounds.is_valid() {
+            global_bounds.include_point(Point3::new(
+                fin_box.min[0],
+                fin_box.min[1],
+                fin_box.min[2],
+            ));
+            global_bounds.include_point(Point3::new(
+                fin_box.max[0],
+                fin_box.max[1],
+                fin_box.max[2],
+            ));
+        }
+        elements.push(ElementIndexEntry {
+            pick_id,
+            entity_id: did.clone(),
+            label: did.clone(),
+            kind: "drafting".into(),
+            storey_id: None,
+            bbox: fin_box,
+            source: "drawing".into(),
+            locked: rec.is_locked(),
+            footprint: Vec::new(),
+            base_z: 0.0,
+            height_m: 0.0,
+            material_id: String::new(),
+        });
+    }
+
+    // --- 3D Free Shapes & Parametric Building Solids ---
+    let bodies = collect_3d_bodies(doc, None);
+    for body in bodies {
+        let pick_id = next_pick_id;
+        next_pick_id += 1;
+        let b3 = body.faces.bbox();
+        if body.faces.vertices.len() >= 3 {
+            global_bounds.include_point(Point3::new(b3.min[0], b3.min[1], b3.min[2]));
+            global_bounds.include_point(Point3::new(b3.max[0], b3.max[1], b3.max[2]));
+        }
+        append_faceset_to_batches_3d(
+            &body.faces,
+            body.storey_id.clone(),
+            &body.default_material,
+            pick_id,
+            &mut batches_3d_map,
+        );
+        elements.push(ElementIndexEntry {
+            pick_id,
+            entity_id: body.entity_id,
+            label: body.label,
+            kind: body.kind,
+            storey_id: body.storey_id,
+            bbox: b3,
+            source: body.source,
+            locked: body.locked,
+            footprint: body
+                .footprint
+                .into_iter()
+                .map(|p| [normalize_zero(p.x), normalize_zero(p.y)])
+                .collect(),
+            base_z: normalize_zero(body.base_z),
+            height_m: normalize_zero(body.height_m),
+            material_id: body.default_material,
+        });
+    }
+
+    DisplayList {
+        version_hash: doc.version_hash(),
+        bounds: global_bounds.finalize_or_zero(),
+        batches_2d: batches_2d_map.into_values().collect(),
+        batches_3d: batches_3d_map.into_values().collect(),
+        elements,
+    }
+}
+
+struct GeneratedBody {
+    entity_id: Id,
+    label: String,
+    kind: String,
+    storey_id: Option<Id>,
+    default_material: String,
+    source: String,
+    locked: bool,
+    footprint: Vec<Point2>,
+    base_z: f64,
+    height_m: f64,
+    faces: FaceSet,
+}
+
+fn collect_curve_loop_points(curves: &[Curve2]) -> Vec<Point2> {
+    let mut pts: Vec<Point2> = Vec::new();
+    for c in curves {
+        for p in c.tessellate(0.02) {
+            if pts
+                .last()
+                .map(|prev| prev.distance(p) > 1.0e-5)
+                .unwrap_or(true)
+            {
+                pts.push(p);
+            }
+        }
+    }
+    strip_closing_duplicate(pts)
+}
+
+fn oriented_rect_points(
+    center: Point2,
+    rot_deg: f64,
+    lx0: f64,
+    lx1: f64,
+    ly0: f64,
+    ly1: f64,
+) -> Vec<Point2> {
+    let rad = rot_deg.to_radians();
+    let (s, c) = (d_sin(rad), d_cos(rad));
+    let ux = Vec2::new(c, s);
+    let uy = Vec2::new(-s, c);
+    vec![
+        center + ux.scale(lx0) + uy.scale(ly0),
+        center + ux.scale(lx1) + uy.scale(ly0),
+        center + ux.scale(lx1) + uy.scale(ly1),
+        center + ux.scale(lx0) + uy.scale(ly1),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_oriented_box(
+    fs: &mut FaceSet,
+    center: Point2,
+    rot_deg: f64,
+    lx0: f64,
+    lx1: f64,
+    ly0: f64,
+    ly1: f64,
+    z0: f64,
+    z1: f64,
+    mat: &str,
+) {
+    if (lx1 - lx0).abs() < 1.0e-4 || (ly1 - ly0).abs() < 1.0e-4 || (z1 - z0).abs() < 1.0e-4 {
+        return;
+    }
+    let pts = oriented_rect_points(center, rot_deg, lx0, lx1, ly0, ly1);
+    let b0 = Point3::new(pts[0].x, pts[0].y, z0);
+    let b1 = Point3::new(pts[1].x, pts[1].y, z0);
+    let b2 = Point3::new(pts[2].x, pts[2].y, z0);
+    let b3 = Point3::new(pts[3].x, pts[3].y, z0);
+    let t0 = Point3::new(pts[0].x, pts[0].y, z1);
+    let t1 = Point3::new(pts[1].x, pts[1].y, z1);
+    let t2 = Point3::new(pts[2].x, pts[2].y, z1);
+    let t3 = Point3::new(pts[3].x, pts[3].y, z1);
+    let m = Some(mat.to_string());
+    let tol = 1.0e-5;
+    fs.add_face_from_points(&[t0, t1, t2, t3], &[], m.clone(), tol);
+    fs.add_face_from_points(&[b0, b3, b2, b1], &[], m.clone(), tol);
+    fs.add_face_from_points(&[b0, b1, t1, t0], &[], m.clone(), tol);
+    fs.add_face_from_points(&[b2, b3, t3, t2], &[], m.clone(), tol);
+    fs.add_face_from_points(&[b1, b2, t2, t1], &[], m.clone(), tol);
+    fs.add_face_from_points(&[b3, b0, t0, t3], &[], m, tol);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_sloped_beam(fs: &mut FaceSet, p0: Point3, p1: Point3, half_w: f64, half_h: f64, mat: &str) {
+    let dxy = Vec2::new(p1.x - p0.x, p1.y - p0.y);
+    let Some(dir) = dxy.normalized() else {
+        return;
+    };
+    let n = dir.perp_left().scale(half_w);
+    let a0 = p0 + Vec3::new(-n.x, -n.y, -half_h);
+    let a1 = p0 + Vec3::new(n.x, n.y, -half_h);
+    let a2 = p0 + Vec3::new(n.x, n.y, half_h);
+    let a3 = p0 + Vec3::new(-n.x, -n.y, half_h);
+    let b0 = p1 + Vec3::new(-n.x, -n.y, -half_h);
+    let b1 = p1 + Vec3::new(n.x, n.y, -half_h);
+    let b2 = p1 + Vec3::new(n.x, n.y, half_h);
+    let b3 = p1 + Vec3::new(-n.x, -n.y, half_h);
+    let m = Some(mat.to_string());
+    let tol = 1.0e-5;
+    fs.add_face_from_points(&[a3, a2, b2, b3], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a0, b0, b1, a1], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a0, a3, b3, b0], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a1, b1, b2, a2], &[], m.clone(), tol);
+    fs.add_face_from_points(&[a0, a1, a2, a3], &[], m.clone(), tol);
+    fs.add_face_from_points(&[b0, b3, b2, b1], &[], m, tol);
+}
+
+fn fixture_primary_material_and_height(kind: &str) -> (&'static str, f64) {
+    match kind {
+        "bed_double" | "bed_single" => ("mat_furn_bed", 0.98),
+        "sofa" | "armchair" => ("mat_furn_fabric", 0.82),
+        "tv" => ("mat_tv_screen", 1.18),
+        "media_console" => ("mat_furn_wood", 0.46),
+        "coffee_table" => ("mat_furn_wood", 0.42),
+        "dining_table" | "desk" => ("mat_furn_wood", 0.75),
+        "rug" => ("mat_furn_rug", 0.015),
+        "wardrobe" => ("mat_furn_wood", 2.15),
+        "kitchen_counter" | "laundry_counter" => ("mat_kitchen_cabinet", 0.90),
+        "kitchen_sink" => ("mat_appliance_steel", 0.91),
+        "stove" => ("mat_tv_screen", 0.92),
+        "refrigerator" => ("mat_appliance_steel", 1.82),
+        "wc" => ("mat_sanitary_porcelain", 0.78),
+        "bath" => ("mat_sanitary_porcelain", 0.55),
+        "basin" | "vanity_sink" => ("mat_sanitary_porcelain", 0.88),
+        "washer" => ("mat_sanitary_porcelain", 0.85),
+        "shower" => ("mat_glass", 1.95),
+        _ => ("mat_furn_wood", 0.75),
+    }
+}
+
+fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
+    let mut fs = FaceSet::new();
+    let c = fx.position;
+    let rot = fx.rotation_deg;
+    let hw = (fx.width_m * 0.5).max(0.12);
+    let hd = (fx.depth_m * 0.5).max(0.06);
+
+    match fx.kind.as_str() {
+        "bed_double" | "bed_single" => {
+            // Wooden base frame, headboard at -X, white mattress, and 1 or 2 pillows
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.28,
+                "mat_furn_wood",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                -hw + 0.09,
+                -hd,
+                hd,
+                elev + 0.28,
+                elev + 0.98,
+                "mat_furn_wood",
+            );
+            let mx0 = (-hw + 0.10).min(hw - 0.05);
+            let mx1 = hw - 0.04;
+            let my0 = -hd + 0.04;
+            let my1 = hd - 0.04;
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                mx0,
+                mx1,
+                my0,
+                my1,
+                elev + 0.28,
+                elev + 0.52,
+                "mat_furn_bed",
+            );
+            let px1 = (mx0 + 0.42).min(mx1 - 0.05);
+            if fx.kind == "bed_double" && fx.depth_m >= 1.25 {
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    mx0 + 0.04,
+                    px1,
+                    my0 + 0.08,
+                    -0.06,
+                    elev + 0.52,
+                    elev + 0.62,
+                    "mat_furn_pillow",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    mx0 + 0.04,
+                    px1,
+                    0.06,
+                    my1 - 0.08,
+                    elev + 0.52,
+                    elev + 0.62,
+                    "mat_furn_pillow",
+                );
+            } else {
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    mx0 + 0.04,
+                    px1,
+                    my0 + 0.08,
+                    my1 - 0.08,
+                    elev + 0.52,
+                    elev + 0.62,
+                    "mat_furn_pillow",
+                );
+            }
+        }
+        "sofa" | "armchair" => {
+            let arm = 0.16_f64.min(hd * 0.28);
+            let back = 0.18_f64.min(hw * 0.30);
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev + 0.06,
+                elev + 0.42,
+                "mat_furn_fabric",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                -hw + back,
+                -hd,
+                hd,
+                elev + 0.42,
+                elev + 0.82,
+                "mat_furn_fabric",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw + back,
+                hw,
+                -hd,
+                -hd + arm,
+                elev + 0.42,
+                elev + 0.62,
+                "mat_furn_fabric",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw + back,
+                hw,
+                hd - arm,
+                hd,
+                elev + 0.42,
+                elev + 0.62,
+                "mat_furn_fabric",
+            );
+        }
+        "tv" => {
+            let stand_d = hw.min(0.14);
+            let screen_w = hd.max(0.45);
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -stand_d,
+                stand_d,
+                -0.22,
+                0.22,
+                elev,
+                elev + 0.46,
+                "mat_furn_wood",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -0.035,
+                0.035,
+                -screen_w,
+                screen_w,
+                elev + 0.50,
+                elev + 1.18,
+                "mat_tv_screen",
+            );
+        }
+        "media_console" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.46,
+                "mat_furn_wood",
+            );
+        }
+        "coffee_table" | "dining_table" | "desk" => {
+            let h = if fx.kind == "coffee_table" {
+                0.42
+            } else {
+                0.75
+            };
+            let leg = 0.055;
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev + h - 0.04,
+                elev + h,
+                "mat_furn_wood",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw + 0.03,
+                -hw + 0.03 + leg,
+                -hd + 0.03,
+                -hd + 0.03 + leg,
+                elev,
+                elev + h - 0.04,
+                "mat_furn_wood",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                hw - 0.03 - leg,
+                hw - 0.03,
+                -hd + 0.03,
+                -hd + 0.03 + leg,
+                elev,
+                elev + h - 0.04,
+                "mat_furn_wood",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw + 0.03,
+                -hw + 0.03 + leg,
+                hd - 0.03 - leg,
+                hd - 0.03,
+                elev,
+                elev + h - 0.04,
+                "mat_furn_wood",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                hw - 0.03 - leg,
+                hw - 0.03,
+                hd - 0.03 - leg,
+                hd - 0.03,
+                elev,
+                elev + h - 0.04,
+                "mat_furn_wood",
+            );
+        }
+        "rug" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev + 0.002,
+                elev + 0.016,
+                "mat_furn_rug",
+            );
+        }
+        "wardrobe" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 2.15,
+                "mat_furn_wood",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -0.015,
+                0.015,
+                -hd - 0.008,
+                -hd + 0.01,
+                elev + 0.04,
+                elev + 2.10,
+                "mat_window_frame",
+            );
+        }
+        "kitchen_counter" | "laundry_counter" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.86,
+                "mat_kitchen_cabinet",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw - 0.01,
+                hw + 0.01,
+                -hd - 0.01,
+                hd + 0.01,
+                elev + 0.86,
+                elev + 0.90,
+                "mat_kitchen_counter",
+            );
+        }
+        "kitchen_sink" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev + 0.86,
+                elev + 0.91,
+                "mat_appliance_steel",
+            );
+        }
+        "stove" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev + 0.87,
+                elev + 0.915,
+                "mat_tv_screen",
+            );
+            let bx = hw * 0.45;
+            let by = hd * 0.45;
+            for sx in [-bx, bx] {
+                for sy in [-by, by] {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot,
+                        sx - 0.08,
+                        sx + 0.08,
+                        sy - 0.08,
+                        sy + 0.08,
+                        elev + 0.915,
+                        elev + 0.935,
+                        "mat_railing",
+                    );
+                }
+            }
+        }
+        "refrigerator" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 1.82,
+                "mat_appliance_steel",
+            );
+        }
+        "wc" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                -hd + 0.22,
+                elev,
+                elev + 0.78,
+                "mat_sanitary_porcelain",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw * 0.88,
+                hw * 0.88,
+                -hd + 0.22,
+                hd,
+                elev,
+                elev + 0.41,
+                "mat_sanitary_porcelain",
+            );
+        }
+        "bath" => {
+            let t = 0.08;
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.12,
+                "mat_sanitary_porcelain",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                -hd + t,
+                elev + 0.12,
+                elev + 0.55,
+                "mat_sanitary_porcelain",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                hd - t,
+                hd,
+                elev + 0.12,
+                elev + 0.55,
+                "mat_sanitary_porcelain",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                -hw + t,
+                -hd + t,
+                hd - t,
+                elev + 0.12,
+                elev + 0.55,
+                "mat_sanitary_porcelain",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                hw - t,
+                hw,
+                -hd + t,
+                hd - t,
+                elev + 0.12,
+                elev + 0.55,
+                "mat_sanitary_porcelain",
+            );
+        }
+        "basin" | "vanity_sink" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.82,
+                "mat_kitchen_cabinet",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw * 0.8,
+                hw * 0.8,
+                -hd * 0.8,
+                hd * 0.8,
+                elev + 0.82,
+                elev + 0.88,
+                "mat_sanitary_porcelain",
+            );
+        }
+        "washer" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.85,
+                "mat_sanitary_porcelain",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw * 0.55,
+                hw * 0.55,
+                hd - 0.01,
+                hd + 0.025,
+                elev + 0.22,
+                elev + 0.64,
+                "mat_appliance_steel",
+            );
+        }
+        "shower" => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.06,
+                "mat_sanitary_porcelain",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                hd - 0.025,
+                hd,
+                elev + 0.06,
+                elev + 1.95,
+                "mat_glass",
+            );
+        }
+        _ => {
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + 0.75,
+                "mat_furn_wood",
+            );
+        }
+    }
+    fs
+}
+
+fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Vec<GeneratedBody> {
+    let mut out = Vec::new();
+
+    // 1. Free 3D shapes
+    for shape in doc.shapes.values() {
+        if let Some(sf) = storey_filter {
+            if shape.storey.as_deref() != Some(sf) {
+                continue;
+            }
+        }
+        let b3 = shape.faces.bbox();
+        out.push(GeneratedBody {
+            entity_id: shape.id.clone(),
+            label: shape.label.clone(),
+            kind: "free_shape".into(),
+            storey_id: shape.storey.clone(),
+            default_material: "mat_default".into(),
+            source: "user".into(),
+            locked: shape.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
+            footprint: vec![
+                Point2::new(b3.min[0], b3.min[1]),
+                Point2::new(b3.max[0], b3.min[1]),
+                Point2::new(b3.max[0], b3.max[1]),
+                Point2::new(b3.min[0], b3.max[1]),
+            ],
+            base_z: b3.min[2],
+            height_m: (b3.max[2] - b3.min[2]).max(0.05),
+            faces: shape.faces.clone(),
+        });
+    }
+
+    // 2. Parametric Walls (extruded in Z-up building space, with hosted door/window voids cut!)
+    for wall in doc.building.walls.values() {
+        if let Some(sf) = storey_filter {
+            if wall.storey != sf {
+                continue;
+            }
+        }
+        let elev = doc
+            .building
+            .storeys
+            .get(&wall.storey)
+            .map(|s| s.elevation.value)
+            .unwrap_or(0.0);
+        if let Some(fs) = synthesize_wall_faceset(doc, wall, elev) {
+            let mat = match wall.role.value {
+                WallRole::ProtectedRoom => "mat_concrete_mamad",
+                WallRole::LoadBearing => "mat_wall_structural",
+                _ => "mat_wall_partition",
+            };
+            let fp = wall
+                .primary_line()
+                .and_then(|line| {
+                    let dir = line.direction()?;
+                    let half_n = dir.perp_left().scale(0.5 * wall.thickness.value);
+                    Some(vec![
+                        line.start - half_n,
+                        line.end - half_n,
+                        line.end + half_n,
+                        line.start + half_n,
+                    ])
+                })
+                .unwrap_or_default();
+            out.push(GeneratedBody {
+                entity_id: wall.id.clone(),
+                label: wall.label.clone(),
+                kind: "wall".into(),
+                storey_id: Some(wall.storey.clone()),
+                default_material: mat.into(),
+                source: format!("{:?}", wall.thickness.source).to_lowercase(),
+                locked: wall.is_locked(),
+                footprint: fp,
+                base_z: elev + wall.base.value,
+                height_m: wall.height.value.max(0.1),
+                faces: fs,
+            });
+        }
+    }
+
+    // 3. Hosted Openings (Door frames + leaf; Window sill + frame + mullions + translucent glass!)
+    for op in doc.building.openings.values() {
+        if let Some(sf) = storey_filter {
+            if op.storey != sf {
+                continue;
+            }
+        }
+        let Some(wall) = doc.building.walls.get(&op.host) else {
+            continue;
+        };
+        let Some(line) = wall.primary_line() else {
+            continue;
+        };
+        let Some(dir) = line.direction() else {
+            continue;
+        };
+        let elev = doc
+            .building
+            .storeys
+            .get(&op.storey)
+            .map(|s| s.elevation.value)
+            .unwrap_or(0.0);
+        let wall_z0 = elev + wall.base.value;
+        let wall_h = wall.height.value.max(0.1);
+        let z0 = wall_z0 + op.sill.value.max(0.0);
+        let op_h = op
+            .height
+            .value
+            .min(wall_h - op.sill.value.max(0.0))
+            .max(0.1);
+        let c = line.start + dir.scale(op.offset.clamp(0.0, line.length()));
+        let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
+        let hw = (op.width.value * 0.5).max(0.18);
+        let half_th = (wall.thickness.value * 0.5 + 0.015).max(0.06);
+        let mut fs = FaceSet::new();
+
+        let (kind_str, default_mat) = match op.kind {
+            OpeningKind::Door => {
+                let jamb = 0.055;
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    -hw,
+                    -hw + jamb,
+                    -half_th,
+                    half_th,
+                    z0,
+                    z0 + op_h,
+                    "mat_door_wood",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    hw - jamb,
+                    hw,
+                    -half_th,
+                    half_th,
+                    z0,
+                    z0 + op_h,
+                    "mat_door_wood",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    -hw,
+                    hw,
+                    -half_th,
+                    half_th,
+                    z0 + op_h - jamb,
+                    z0 + op_h,
+                    "mat_door_wood",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    -hw + jamb,
+                    hw - jamb,
+                    -0.025,
+                    0.025,
+                    z0 + 0.01,
+                    z0 + op_h - jamb,
+                    "mat_door_wood",
+                );
+                // Small metal handle plate
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    hw - jamb - 0.14,
+                    hw - jamb - 0.06,
+                    -0.045,
+                    0.045,
+                    z0 + 0.96,
+                    z0 + 1.04,
+                    "mat_railing",
+                );
+                ("door", "mat_door_wood")
+            }
+            OpeningKind::Window => {
+                let fr = 0.055;
+                let fd = 0.045_f64.min(half_th);
+                // Stone/aluminum sill projecting slightly
+                if op.sill.value > 0.15 {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot_deg,
+                        -hw - 0.04,
+                        hw + 0.04,
+                        -half_th - 0.02,
+                        half_th + 0.02,
+                        z0 - 0.04,
+                        z0 + 0.01,
+                        "mat_stone",
+                    );
+                }
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    -hw,
+                    -hw + fr,
+                    -fd,
+                    fd,
+                    z0,
+                    z0 + op_h,
+                    "mat_window_frame",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    hw - fr,
+                    hw,
+                    -fd,
+                    fd,
+                    z0,
+                    z0 + op_h,
+                    "mat_window_frame",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    -hw + fr,
+                    hw - fr,
+                    -fd,
+                    fd,
+                    z0,
+                    z0 + fr,
+                    "mat_window_frame",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    -hw + fr,
+                    hw - fr,
+                    -fd,
+                    fd,
+                    z0 + op_h - fr,
+                    z0 + op_h,
+                    "mat_window_frame",
+                );
+                if op.width.value >= 1.60 {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot_deg,
+                        -0.025,
+                        0.025,
+                        -fd,
+                        fd,
+                        z0 + fr,
+                        z0 + op_h - fr,
+                        "mat_window_frame",
+                    );
+                }
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot_deg,
+                    -hw + fr,
+                    hw - fr,
+                    -0.012,
+                    0.012,
+                    z0 + fr,
+                    z0 + op_h - fr,
+                    "mat_glass",
+                );
+                ("window", "mat_glass")
+            }
+            OpeningKind::Void => continue,
+        };
+
+        out.push(GeneratedBody {
+            entity_id: op.id.clone(),
+            label: op.label.clone(),
+            kind: kind_str.into(),
+            storey_id: Some(op.storey.clone()),
+            default_material: default_mat.into(),
+            source: format!("{:?}", op.width.source).to_lowercase(),
+            locked: op.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
+            footprint: oriented_rect_points(c, rot_deg, -hw, hw, -half_th, half_th),
+            base_z: z0,
+            height_m: op_h,
+            faces: fs,
+        });
+    }
+
+    // 4. Parametric Slabs (supports both single-polyline and multi-segment curve loops, with holes!)
+    for slab in doc.building.slabs.values() {
+        if let Some(sf) = storey_filter {
+            if slab.storey != sf {
+                continue;
+            }
+        }
+        let elev = doc
+            .building
+            .storeys
+            .get(&slab.storey)
+            .map(|s| s.elevation.value)
+            .unwrap_or(0.0);
+        let outer_pts = collect_curve_loop_points(&slab.outline);
+        if outer_pts.len() >= 3 {
+            let hole_pts: Vec<Vec<Point2>> = slab
+                .holes
+                .iter()
+                .map(|h| collect_curve_loop_points(h))
+                .filter(|pts| pts.len() >= 3)
+                .collect();
+            let lab_up = slab.label.to_uppercase();
+            let mat = if lab_up.contains("BALC") || lab_up.contains("RIZUF") {
+                "mat_balcony_tile"
+            } else {
+                "mat_slab"
+            };
+            if let Some((fs, _)) = FaceSet::make_extruded_polygon(
+                &outer_pts,
+                &hole_pts,
+                elev - slab.thickness.value,
+                slab.thickness.value,
+                Some(mat.into()),
+            ) {
+                out.push(GeneratedBody {
+                    entity_id: slab.id.clone(),
+                    label: slab.label.clone(),
+                    kind: "slab".into(),
+                    storey_id: Some(slab.storey.clone()),
+                    default_material: mat.into(),
+                    source: format!("{:?}", slab.thickness.source).to_lowercase(),
+                    locked: slab.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
+                    footprint: outer_pts,
+                    base_z: elev - slab.thickness.value,
+                    height_m: slab.thickness.value,
+                    faces: fs,
+                });
+            }
+        }
+    }
+
+    // 5. Parametric Roofs
+    for roof in doc.building.roofs.values() {
+        if let Some(sf) = storey_filter {
+            if roof.storey != sf {
+                continue;
+            }
+        }
+        let (elev, ftf) = doc
+            .building
+            .storeys
+            .get(&roof.storey)
+            .map(|s| (s.elevation.value, s.floor_to_floor.value))
+            .unwrap_or((0.0, 3.0));
+        let outer_pts = collect_curve_loop_points(&roof.outline);
+        if outer_pts.len() >= 3 {
+            if let Some((fs, _)) = FaceSet::make_extruded_polygon(
+                &outer_pts,
+                &[],
+                elev + ftf,
+                0.22,
+                Some("mat_roof".into()),
+            ) {
+                out.push(GeneratedBody {
+                    entity_id: roof.id.clone(),
+                    label: roof.label.clone(),
+                    kind: "roof".into(),
+                    storey_id: Some(roof.storey.clone()),
+                    default_material: "mat_roof".into(),
+                    source: "drawing".into(),
+                    locked: roof.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
+                    footprint: outer_pts,
+                    base_z: elev + ftf,
+                    height_m: 0.22,
+                    faces: fs,
+                });
+            }
+        }
+    }
+
+    // 6. Parametric Stairs (multi-flight, sloped waist soffit, intermediate landing, inner handrail)
+    for stair in doc.building.stairs.values() {
+        if let Some(sf) = storey_filter {
+            if stair.storey != sf {
+                continue;
+            }
+        }
+        if stair.flights.is_empty() {
+            continue;
+        }
+        let elev = doc
+            .building
+            .storeys
+            .get(&stair.storey)
+            .map(|s| s.elevation.value)
+            .unwrap_or(0.0);
+        let total_risers: u32 = stair.flights.iter().map(|f| f.risers.max(1)).sum();
+        let target_rise = stair
+            .to_storey
+            .as_deref()
+            .and_then(|sid| doc.building.storeys.get(sid))
+            .map(|s| s.elevation.value - elev)
+            .filter(|r| *r > 0.5)
+            .unwrap_or((total_risers as f64) * stair.riser.value);
+        let riser_h = (target_rise / (total_risers.max(1) as f64)).clamp(0.10, 0.25);
+        let waist = 0.16_f64;
+
+        let mut fs = FaceSet::new();
+        let mut cur_z = elev;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut push_fp = |p: Point2| {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        };
+
+        let n_flights = stair.flights.len();
+        let mut rendered_any = false;
+        for (idx, flight) in stair.flights.iter().enumerate() {
+            let run_len = flight.start.distance(flight.end);
+            if run_len < 0.20 {
+                continue;
+            }
+            let Some(dir) = (flight.end - flight.start).normalized() else {
+                continue;
+            };
+            rendered_any = true;
+            let fw = flight.width_m.clamp(0.60, 2.40);
+            let hw = 0.5 * fw;
+            let perp_unit = dir.perp_left();
+            let perp = perp_unit.scale(hw);
+            let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
+            let n_steps = flight.risers.max(1);
+            let step_run = run_len / (n_steps as f64);
+
+            for p in [
+                flight.start - perp,
+                flight.end - perp,
+                flight.end + perp,
+                flight.start + perp,
+            ] {
+                push_fp(p);
+            }
+
+            // Stepped flight with sloped waist soffit (first step grounds at elev)
+            for s in 0..n_steps {
+                let f_s = s as f64;
+                let s0 = flight.start + dir.scale(f_s * step_run);
+                let s1 = flight.start + dir.scale((f_s + 1.0) * step_run);
+                let mid = s0.midpoint(s1);
+                let step_z_top = cur_z + (f_s + 1.0) * riser_h;
+                let step_z_bot = if idx == 0 && s == 0 {
+                    elev
+                } else {
+                    (cur_z + f_s * riser_h - waist).max(elev)
+                };
+                let lx0 = -0.5 * step_run - if s > 0 { 0.01 } else { 0.0 };
+                let lx1 = 0.5 * step_run;
+                add_oriented_box(
+                    &mut fs,
+                    mid,
+                    rot_deg,
+                    lx0,
+                    lx1,
+                    -hw,
+                    hw,
+                    step_z_bot,
+                    step_z_top,
+                    "mat_stair",
+                );
+            }
+
+            let next_z = cur_z + (n_steps as f64) * riser_h;
+
+            // Inner handrail and posts (0.92 m above step nosings)
+            let inner_sign = if n_flights >= 2 {
+                let other_idx = if idx + 1 < n_flights {
+                    idx + 1
+                } else {
+                    idx - 1
+                };
+                let other = &stair.flights[other_idx];
+                let to_other = other.start.midpoint(other.end) - flight.start.midpoint(flight.end);
+                if perp_unit.dot(to_other) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            } else {
+                1.0
+            };
+            let rail_off = perp_unit.scale(inner_sign * (hw - 0.04));
+            let rail_h = 0.92;
+            let p_rail_a = flight.start + dir.scale(0.5 * step_run) + rail_off;
+            let p_rail_m = flight.start.midpoint(flight.end) + rail_off;
+            let p_rail_b = flight.end - dir.scale(0.5 * step_run) + rail_off;
+            let z_rail_a = cur_z + riser_h;
+            let z_rail_m = 0.5 * (cur_z + next_z);
+            let z_rail_b = next_z;
+            for (rp, rz) in [
+                (p_rail_a, z_rail_a),
+                (p_rail_m, z_rail_m),
+                (p_rail_b, z_rail_b),
+            ] {
+                add_oriented_box(
+                    &mut fs,
+                    rp,
+                    rot_deg,
+                    -0.025,
+                    0.025,
+                    -0.025,
+                    0.025,
+                    rz,
+                    rz + rail_h,
+                    "mat_railing",
+                );
+            }
+            add_sloped_beam(
+                &mut fs,
+                Point3::new(p_rail_a.x, p_rail_a.y, z_rail_a + rail_h),
+                Point3::new(p_rail_b.x, p_rail_b.y, z_rail_b + rail_h),
+                0.025,
+                0.025,
+                "mat_railing",
+            );
+
+            // Intermediate landing slab connecting this flight to the next flight
+            if idx + 1 < n_flights {
+                let next_fl = &stair.flights[idx + 1];
+                let next_fw = next_fl.width_m.clamp(0.60, 2.40);
+                let land_d = fw.max(next_fw).clamp(0.85, 1.30);
+                let dir_b = (next_fl.end - next_fl.start).normalized().unwrap_or(dir);
+                let perp_b = dir_b.perp_left().scale(0.5 * next_fw);
+                let corner_pts = [
+                    flight.end - perp,
+                    flight.end + perp,
+                    next_fl.start - perp_b,
+                    next_fl.start + perp_b,
+                ];
+                let origin = flight.end;
+                let mut u_min = 0.0_f64;
+                let mut u_max = 0.0_f64;
+                let mut v_min = f64::INFINITY;
+                let mut v_max = f64::NEG_INFINITY;
+                for cp in corner_pts {
+                    let rel = cp - origin;
+                    let u = rel.dot(dir);
+                    let v = rel.dot(perp_unit);
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                }
+                if dir.dot(dir_b) < -0.5 {
+                    // U-turn / dog-leg: extend landing slab forward along +dir
+                    u_max = u_max.max(0.0) + land_d;
+                } else {
+                    if u_max - u_min < 0.85 {
+                        u_max = u_min + 0.85;
+                    }
+                    if v_max - v_min < 0.85 {
+                        let vc = 0.5 * (v_min + v_max);
+                        v_min = vc - 0.425;
+                        v_max = vc + 0.425;
+                    }
+                }
+                let l_pts = [
+                    origin + dir.scale(u_min) + perp_unit.scale(v_min),
+                    origin + dir.scale(u_max) + perp_unit.scale(v_min),
+                    origin + dir.scale(u_max) + perp_unit.scale(v_max),
+                    origin + dir.scale(u_min) + perp_unit.scale(v_max),
+                ];
+                for lp in l_pts {
+                    push_fp(lp);
+                }
+                add_oriented_box(
+                    &mut fs,
+                    origin,
+                    rot_deg,
+                    u_min,
+                    u_max,
+                    v_min,
+                    v_max,
+                    next_z - waist,
+                    next_z,
+                    "mat_stair",
+                );
+            }
+
+            cur_z = next_z;
+        }
+
+        if rendered_any && min_x.is_finite() {
+            let fp = vec![
+                Point2::new(min_x, min_y),
+                Point2::new(max_x, min_y),
+                Point2::new(max_x, max_y),
+                Point2::new(min_x, max_y),
+            ];
+            out.push(GeneratedBody {
+                entity_id: stair.id.clone(),
+                label: stair.label.clone(),
+                kind: "stair".into(),
+                storey_id: Some(stair.storey.clone()),
+                default_material: "mat_stair".into(),
+                source: format!("{:?}", stair.riser.source).to_lowercase(),
+                locked: stair.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
+                footprint: fp,
+                base_z: elev,
+                height_m: (cur_z - elev).max(0.2),
+                faces: fs,
+            });
+        }
+    }
+
+    // 7. Balcony & Stair Railings (posts + top handrail + translucent glass infill!)
+    for rl in doc.building.railings.values() {
+        if let Some(sf) = storey_filter {
+            if rl.storey != sf {
+                continue;
+            }
+        }
+        if rl.points.len() < 2 {
+            continue;
+        }
+        let elev = doc
+            .building
+            .storeys
+            .get(&rl.storey)
+            .map(|s| s.elevation.value)
+            .unwrap_or(0.0);
+        let h = rl.height.value.clamp(0.6, 1.5);
+        let mut fs = FaceSet::new();
+        for seg in rl.points.windows(2) {
+            let p0 = seg[0];
+            let p1 = seg[1];
+            let len = p0.distance(p1);
+            if len < 0.08 {
+                continue;
+            }
+            let dir = (p1 - p0).normalized().unwrap_or(Vec2::new(1.0, 0.0));
+            let mid = p0.midpoint(p1);
+            let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
+            let hlen = len * 0.5;
+            // Top handrail
+            add_oriented_box(
+                &mut fs,
+                mid,
+                rot_deg,
+                -hlen,
+                hlen,
+                -0.03,
+                0.03,
+                elev + h - 0.05,
+                elev + h,
+                "mat_railing",
+            );
+            // Translucent glass balustrade infill
+            add_oriented_box(
+                &mut fs,
+                mid,
+                rot_deg,
+                -hlen,
+                hlen,
+                -0.01,
+                0.01,
+                elev + 0.06,
+                elev + h - 0.06,
+                "mat_glass",
+            );
+            // Posts at start, end, and every ~1.25 m
+            let n_posts = (len / 1.25).ceil().max(1.0) as usize;
+            for k in 0..=n_posts {
+                let t = (k as f64) / (n_posts as f64);
+                let post_pt = p0 + dir.scale(t * len);
+                add_oriented_box(
+                    &mut fs,
+                    post_pt,
+                    rot_deg,
+                    -0.025,
+                    0.025,
+                    -0.025,
+                    0.025,
+                    elev,
+                    elev + h,
+                    "mat_railing",
+                );
+            }
+        }
+        out.push(GeneratedBody {
+            entity_id: rl.id.clone(),
+            label: rl.label.clone(),
+            kind: "railing".into(),
+            storey_id: Some(rl.storey.clone()),
+            default_material: "mat_railing".into(),
+            source: format!("{:?}", rl.height.source).to_lowercase(),
+            locked: rl.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
+            footprint: rl.points.clone(),
+            base_z: elev,
+            height_m: h,
+            faces: fs,
+        });
+    }
+
+    // 8. Furniture, Kitchen, Appliances & Sanitary Fixtures
+    for fx in doc.building.fixtures.values() {
+        if let Some(sf) = storey_filter {
+            if fx.storey != sf {
+                continue;
+            }
+        }
+        let elev = doc
+            .building
+            .storeys
+            .get(&fx.storey)
+            .map(|s| s.elevation.value)
+            .unwrap_or(0.0);
+        let fs = synthesize_fixture_faceset(fx, elev);
+        let (default_mat, h) = fixture_primary_material_and_height(&fx.kind);
+        let hw = (fx.width_m * 0.5).max(0.12);
+        let hd = (fx.depth_m * 0.5).max(0.06);
+        out.push(GeneratedBody {
+            entity_id: fx.id.clone(),
+            label: fx.label.clone(),
+            kind: "fixture".into(),
+            storey_id: Some(fx.storey.clone()),
+            default_material: default_mat.into(),
+            source: "drawing".into(),
+            locked: false,
+            footprint: oriented_rect_points(fx.position, fx.rotation_deg, -hw, hw, -hd, hd),
+            base_z: elev,
+            height_m: h,
+            faces: fs,
+        });
+    }
+
+    out
+}
+
+fn strip_closing_duplicate(mut pts: Vec<Point2>) -> Vec<Point2> {
+    while pts.len() >= 2 && pts.first().unwrap().distance(*pts.last().unwrap()) <= 1.0e-6 {
+        pts.pop();
+    }
+    pts
+}
+
+fn synthesize_wall_faceset(
+    doc: &CanonicalDocument,
+    wall: &Wall,
+    storey_elev: f64,
+) -> Option<FaceSet> {
+    let line = wall.primary_line()?;
+    let dir = line.direction()?;
+    let half_n = dir.perp_left().scale(0.5 * wall.thickness.value);
+    let z0 = storey_elev + wall.base.value;
+    let h = wall.height.value.max(0.1);
+    let footprint = [
+        line.start - half_n,
+        line.end - half_n,
+        line.end + half_n,
+        line.start + half_n,
+    ];
+    let (mut wall_fs, _) = FaceSet::make_extruded_polygon(&footprint, &[], z0, h, None)?;
+
+    // Subtract hosted opening void boxes via clean-room BSP boolean subtraction!
+    for op in doc.building.openings.values() {
+        if op.host != wall.id {
+            continue;
+        }
+        let wlen = line.length();
+        let c = line.start + dir.scale(op.offset.clamp(0.0, wlen));
+        let half_ow = dir.scale(0.5 * op.width.value);
+        // Overshoot thickness slightly so BSP subtraction cuts cleanly through both wall faces
+        let cut_n = dir.perp_left().scale(0.5 * wall.thickness.value + 0.05);
+        let cut_footprint = [
+            c - half_ow - cut_n,
+            c + half_ow - cut_n,
+            c + half_ow + cut_n,
+            c - half_ow + cut_n,
+        ];
+        let sill_z = z0 + op.sill.value.max(0.0);
+        let cut_h = op.height.value.min(h - op.sill.value.max(0.0)).max(0.1);
+        if let Some((cutter_fs, _)) =
+            FaceSet::make_extruded_polygon(&cut_footprint, &[], sill_z, cut_h, None)
+        {
+            wall_fs = wall_fs.boolean_subtract(&cutter_fs, 1.0e-4);
+        }
+    }
+    Some(wall_fs)
+}
+
+fn append_faceset_to_batches_3d(
+    fs: &FaceSet,
+    storey_id: Option<Id>,
+    default_material: &str,
+    pick_id: u32,
+    batches: &mut BTreeMap<(Option<Id>, String), Batch3D>,
+) {
+    for (&fid, face) in &fs.faces {
+        let mat = face
+            .front_material
+            .clone()
+            .unwrap_or_else(|| default_material.to_string());
+        let batch = batches
+            .entry((storey_id.clone(), mat.clone()))
+            .or_insert_with(|| Batch3D {
+                storey_id: storey_id.clone(),
+                material_id: mat,
+                positions_f32: Vec::new(),
+                normals_f32: Vec::new(),
+                uvs_f32: Vec::new(),
+                indices_u32: Vec::new(),
+                edge_indices_u32: Vec::new(),
+                pick_ids_u32: Vec::new(),
+            });
+
+        let n = face.plane.normal;
+        let tris = fs.triangulate_face(fid);
+        let mut local_vmap: BTreeMap<u32, u32> = BTreeMap::new();
+
+        for tri in tris {
+            for &vid in &tri {
+                let idx = *local_vmap.entry(vid).or_insert_with(|| {
+                    let base_idx = (batch.positions_f32.len() / 3) as u32;
+                    let p = fs.vertices[&vid];
+                    let uv = face.uv_projection.project_uv(p);
+                    batch
+                        .positions_f32
+                        .extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32]);
+                    batch
+                        .normals_f32
+                        .extend_from_slice(&[n.x as f32, n.y as f32, n.z as f32]);
+                    batch.uvs_f32.extend_from_slice(&uv);
+                    batch.pick_ids_u32.push(pick_id);
+                    base_idx
+                });
+                batch.indices_u32.push(idx);
+            }
+        }
+
+        // Hard crease edges (`!edge.soft`)
+        let loop_len = face.outer_loop.len();
+        for i in 0..loop_len {
+            let va = face.outer_loop[i];
+            let vb = face.outer_loop[(i + 1) % loop_len];
+            if let (Some(&ia), Some(&ib)) = (local_vmap.get(&va), local_vmap.get(&vb)) {
+                batch.edge_indices_u32.extend_from_slice(&[ia, ib]);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary GLB (`glTF 2.0`) Exporter — Z-up Building -> Y-up glTF
+// ---------------------------------------------------------------------------
+
+/// Converts right-handed Z-up building coordinates `(x, y, z)` to right-handed
+/// Y-up glTF 2.0 coordinates `(x, z, -y)` (building elements are stored in
+/// metres Z-up and converted to Y-up solely at export time).
+#[inline]
+pub fn z_up_to_gltf_y_up(p: Point3) -> [f32; 3] {
+    [
+        normalize_zero(p.x) as f32,
+        normalize_zero(p.z) as f32,
+        normalize_zero(-p.y) as f32,
+    ]
+}
+
+#[inline]
+pub fn z_up_normal_to_gltf_y_up(n: Vec3) -> [f32; 3] {
+    [
+        normalize_zero(n.x) as f32,
+        normalize_zero(n.z) as f32,
+        normalize_zero(-n.y) as f32,
+    ]
+}
+
+/// Exports the 3D scene (all storeys, or a single optional `storey_filter`)
+/// as a standards-compliant binary **glTF 2.0 (`.glb`)** byte buffer.
+pub fn export_glb(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Vec<u8> {
+    let bodies = collect_3d_bodies(doc, storey_filter);
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    for body in &bodies {
+        for (&fid, face) in &body.faces.faces {
+            let n_yup = z_up_normal_to_gltf_y_up(face.plane.normal);
+            for tri in body.faces.triangulate_face(fid) {
+                // Note: (x, y, z) -> (x, z, -y) has determinant +1 (pure -90 deg rotation around +X),
+                // so CCW triangle winding `[0, 1, 2]` stays right-handed CCW in glTF!
+                for &vid in &tri {
+                    let p = body.faces.vertices[&vid];
+                    let base = positions.len() as u32;
+                    positions.push(z_up_to_gltf_y_up(p));
+                    normals.push(n_yup);
+                    uvs.push(face.uv_projection.project_uv(p));
+                    indices.push(base);
+                }
+            }
+        }
+    }
+
+    // Ensure valid non-empty glTF buffer even on an empty document
+    let has_geometry = !positions.is_empty();
+    let mut bin_data: Vec<u8> = Vec::new();
+
+    let mut min_pos = [f32::INFINITY; 3];
+    let mut max_pos = [f32::NEG_INFINITY; 3];
+    for p in &positions {
+        for k in 0..3 {
+            min_pos[k] = min_pos[k].min(p[k]);
+            max_pos[k] = max_pos[k].max(p[k]);
+        }
+    }
+    if !has_geometry {
+        min_pos = [0.0, 0.0, 0.0];
+        max_pos = [0.0, 0.0, 0.0];
+    }
+
+    // Pack POSITIONS, NORMALS, TEXCOORD_0, INDICES into 4-byte-aligned binary chunk
+    let pos_offset = bin_data.len();
+    for p in &positions {
+        for &c in p {
+            bin_data.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let pos_len = bin_data.len() - pos_offset;
+
+    let norm_offset = bin_data.len();
+    for n in &normals {
+        for &c in n {
+            bin_data.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let norm_len = bin_data.len() - norm_offset;
+
+    let uv_offset = bin_data.len();
+    for uv in &uvs {
+        for &c in uv {
+            bin_data.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let uv_len = bin_data.len() - uv_offset;
+
+    let idx_offset = bin_data.len();
+    for &idx in &indices {
+        bin_data.extend_from_slice(&idx.to_le_bytes());
+    }
+    let idx_len = bin_data.len() - idx_offset;
+
+    while bin_data.len() % 4 != 0 {
+        bin_data.push(0);
+    }
+
+    let gltf_json = if has_geometry {
+        json!({
+            "asset": {
+                "version": "2.0",
+                "generator": format!("nimer-geom {}", doc.engine_version),
+                "extras": {
+                    "coordinate_system": "Y_UP_FROM_NIMER_Z_UP",
+                    "document_hash": doc.version_hash(),
+                    "storey_filter": storey_filter,
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": storey_filter.unwrap_or("Building"), "mesh": 0 }],
+            "materials": [{
+                "name": "NimerArchitectural",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.92, 0.91, 0.88, 1.0],
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.85
+                },
+                "doubleSided": true
+            }],
+            "meshes": [{
+                "name": "StoreyGeometry",
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": 0,
+                        "NORMAL": 1,
+                        "TEXCOORD_0": 2
+                    },
+                    "indices": 3,
+                    "material": 0,
+                    "mode": 4
+                }]
+            }],
+            "buffers": [{ "byteLength": bin_data.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len, "target": 34962 },
+                { "buffer": 0, "byteOffset": norm_offset, "byteLength": norm_len, "target": 34962 },
+                { "buffer": 0, "byteOffset": uv_offset, "byteLength": uv_len, "target": 34962 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len, "target": 34963 }
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": positions.len(),
+                    "type": "VEC3",
+                    "min": min_pos,
+                    "max": max_pos
+                },
+                {
+                    "bufferView": 1,
+                    "componentType": 5126,
+                    "count": normals.len(),
+                    "type": "VEC3"
+                },
+                {
+                    "bufferView": 2,
+                    "componentType": 5126,
+                    "count": uvs.len(),
+                    "type": "VEC2"
+                },
+                {
+                    "bufferView": 3,
+                    "componentType": 5125,
+                    "count": indices.len(),
+                    "type": "SCALAR"
+                }
+            ]
+        })
+    } else {
+        json!({
+            "asset": {
+                "version": "2.0",
+                "generator": format!("nimer-geom {}", doc.engine_version)
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [] }],
+            "nodes": []
+        })
+    };
+
+    let mut json_bytes = serde_json::to_vec(&gltf_json).unwrap_or_default();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+
+    let total_length = 12
+        + 8
+        + json_bytes.len()
+        + if bin_data.is_empty() {
+            0
+        } else {
+            8 + bin_data.len()
+        };
+
+    let mut glb = Vec::with_capacity(total_length);
+    glb.extend_from_slice(&0x46546C67u32.to_le_bytes()); // "glTF" magic
+    glb.extend_from_slice(&2u32.to_le_bytes()); // version 2
+    glb.extend_from_slice(&(total_length as u32).to_le_bytes());
+
+    // Chunk 0: JSON (`0x4E4F534A`)
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+
+    // Chunk 1: BIN (`0x004E4942`)
+    if !bin_data.is_empty() {
+        glb.extend_from_slice(&(bin_data.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin_data);
+    }
+
+    glb
+}
+
+// ---------------------------------------------------------------------------
+// 3. Wavefront OBJ & Binary STL Exporters
+// ---------------------------------------------------------------------------
+
+pub fn export_obj(doc: &CanonicalDocument, storey_filter: Option<&str>) -> String {
+    use core::fmt::Write;
+    let bodies = collect_3d_bodies(doc, storey_filter);
+    let mut out = String::from("# Generated by nimer-geom (Z-up metres)\n");
+    let mut v_offset = 1u32;
+
+    for body in &bodies {
+        let _ = writeln!(&mut out, "o {}", body.label);
+        let mut vid_map: BTreeMap<u32, u32> = BTreeMap::new();
+        for (&vid, &p) in &body.faces.vertices {
+            let _ = writeln!(
+                &mut out,
+                "v {:.6} {:.6} {:.6}",
+                normalize_zero(p.x),
+                normalize_zero(p.y),
+                normalize_zero(p.z)
+            );
+            vid_map.insert(vid, v_offset);
+            v_offset += 1;
+        }
+        for &fid in body.faces.faces.keys() {
+            for tri in body.faces.triangulate_face(fid) {
+                let _ = writeln!(
+                    &mut out,
+                    "f {} {} {}",
+                    vid_map[&tri[0]], vid_map[&tri[1]], vid_map[&tri[2]]
+                );
+            }
+        }
+    }
+    out
+}
+
+pub fn export_stl(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Vec<u8> {
+    let bodies = collect_3d_bodies(doc, storey_filter);
+    let mut tris: Vec<(Vec3, [Point3; 3])> = Vec::new();
+    for body in &bodies {
+        for (&fid, face) in &body.faces.faces {
+            for tri in body.faces.triangulate_face(fid) {
+                tris.push((
+                    face.plane.normal,
+                    [
+                        body.faces.vertices[&tri[0]],
+                        body.faces.vertices[&tri[1]],
+                        body.faces.vertices[&tri[2]],
+                    ],
+                ));
+            }
+        }
+    }
+
+    let mut buf = Vec::with_capacity(84 + tris.len() * 50);
+    let mut header = [0u8; 80];
+    let title = b"nimer-geom binary STL (Z-up metres)";
+    header[..title.len()].copy_from_slice(title);
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+
+    for (n, pts) in tris {
+        for val in [n.x as f32, n.y as f32, n.z as f32] {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        for p in pts {
+            for val in [p.x as f32, p.y as f32, p.z as f32] {
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes()); // attribute byte count
+    }
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// 4. `measure.Model` Projector (`project_to_measure_model`)
+// ---------------------------------------------------------------------------
+
+/// Projects `CanonicalDocument` into the `measure.Model` JSON dictionary shape so
+/// downstream deterministic geometric constraint checks run identically on
+/// reconstructed or edited 3D documents.
+pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
+    let floors: Vec<serde_json::Value> = if doc.building.storeys.is_empty() {
+        vec![json!({
+            "id": "F0",
+            "name_he": "קומת קרקע",
+            "name_en": "Ground Floor",
+            "level_m": 0.0,
+            "level_text": "+0.00",
+            "bbox": [0.0, 0.0, 0.0, 0.0],
+            "source": "single",
+            "storey_height_m": null,
+            "file": "",
+            "height": null,
+            "missing_xrefs": [],
+            "apartments": []
+        })]
+    } else {
+        doc.building
+            .storeys
+            .values()
+            .map(|st| {
+                let storey_h = if st.floor_to_floor.may_support_finding() {
+                    Some(st.floor_to_floor.value)
+                } else {
+                    None
+                };
+                json!({
+                    "id": st.id,
+                    "name_he": st.name.he,
+                    "name_en": st.name.en,
+                    "level_m": st.elevation.value,
+                    "level_text": format!("{:+.2}", st.elevation.value),
+                    "bbox": storey_bbox_2d(doc, &st.id),
+                    "source": format!("{:?}", st.elevation.source).to_lowercase(),
+                    "storey_height_m": storey_h,
+                    "file": "",
+                    "height": {
+                        "value": st.floor_to_floor.value,
+                        "source": format!("{:?}", st.floor_to_floor.source).to_lowercase(),
+                        "confidence": format!("{:?}", st.floor_to_floor.confidence).to_lowercase(),
+                        "confirmed": st.heights_confirmed
+                    },
+                    "missing_xrefs": [],
+                    "apart": ""
+                })
+            })
+            .collect()
+    };
+
+    let space_list: Vec<_> = doc.building.spaces.values().collect();
+    let rooms: Vec<serde_json::Value> = space_list
+        .iter()
+        .map(|sp| {
+            let fixtures: Vec<String> = doc
+                .building
+                .fixtures
+                .values()
+                .filter(|fx| fx.room.as_deref() == Some(sp.id.as_str()))
+                .map(|fx| fx.kind.clone())
+                .collect();
+            let height_m = if sp.ceiling.may_support_finding() {
+                Some(sp.ceiling.value)
+            } else {
+                None
+            };
+            json!({
+                "id": sp.id,
+                "key": sp.label,
+                "floor": sp.storey,
+                "name": sp.name,
+                "kind": sp.use_kind.value,
+                "area_m2": sp.area_m2,
+                "width_m": sp.min_width_m,
+                "height_m": height_m,
+                "height_source": if height_m.is_some() { Some(format!("{:?}", sp.ceiling.source).to_lowercase()) } else { None },
+                "outline": sp.polygon.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+                "stated_area_m2": sp.stated_area.as_ref().map(|v| v.value),
+                "source": format!("{:?}", sp.use_kind.source).to_lowercase(),
+                "confidence": format!("{:?}", sp.use_kind.confidence).to_lowercase(),
+                "use": null,
+                "mech_vent": sp.mech_vent,
+                "label_at": null,
+                "corrected": sp.use_kind.source == crate::document::Source::User,
+                "wet_kind": sp.wet_kind,
+                "fixtures": fixtures,
+                "apartment": null,
+                "open_m": 0.0,
+                "layer": ""
+            })
+        })
+        .collect();
+
+    let walls: Vec<serde_json::Value> = doc
+        .building
+        .walls
+        .values()
+        .filter_map(|w| {
+            let l = w.primary_line()?;
+            let kind = if w.role.value == WallRole::ProtectedRoom {
+                "protected"
+            } else if w.exterior.value {
+                "exterior"
+            } else {
+                "interior"
+            };
+            let adj_rooms: Vec<String> = space_list
+                .iter()
+                .filter(|sp| sp.boundary.iter().any(|b| b.wall == w.id))
+                .map(|sp| sp.label.clone())
+                .collect();
+            Some(json!({
+                "key": w.label,
+                "floor": w.storey,
+                "a": l.start.to_array(),
+                "b": l.end.to_array(),
+                "thickness_m": w.thickness.value,
+                "kind": kind,
+                "rooms": adj_rooms,
+                "layer": ""
+            }))
+        })
+        .collect();
+
+    let openings: Vec<serde_json::Value> = doc
+        .building
+        .openings
+        .values()
+        .map(|op| {
+            let kind_str = match op.kind {
+                OpeningKind::Door => "door",
+                OpeningKind::Window => "window",
+                OpeningKind::Void => "void",
+            };
+            // Determine adjacent rooms across the host wall
+            let mut joined_rooms: Vec<String> = Vec::new();
+            let rad = op.derived_rotation_deg.to_radians();
+            let dir = Vec2::new(d_cos(rad), d_sin(rad));
+            let perp = dir.perp_left();
+            for probe_d in [0.40, -0.40] {
+                let probe = op.derived_center + perp.scale(probe_d);
+                for sp in &space_list {
+                    if sp.storey == op.storey
+                        && point_in_polygon(probe, &sp.polygon)
+                        && !joined_rooms.contains(&sp.label)
+                    {
+                        joined_rooms.push(sp.label.clone());
+                    }
+                }
+            }
+            let room_index = joined_rooms
+                .first()
+                .and_then(|rk| space_list.iter().position(|s| &s.label == rk));
+            // Use clear_width when evidenced; otherwise nominal width for `measure.Opening.width_m`
+            let effective_w = op
+                .clear_width
+                .as_ref()
+                .map(|cw| cw.value)
+                .unwrap_or(op.width.value);
+            let half = dir.scale(0.5 * effective_w);
+            let outline = vec![
+                (op.derived_center - half).to_array(),
+                (op.derived_center + half).to_array(),
+            ];
+            json!({
+                "id": op.id,
+                "key": op.label,
+                "floor": op.storey,
+                "kind": kind_str,
+                "room_index": room_index,
+                "rooms": joined_rooms,
+                "width_m": effective_w,
+                "nominal_width_m": op.width.value,
+                "clear_width_known": op.clear_width.is_some(),
+                "height_m": Some(op.height.value),
+                "sill_m": Some(op.sill.value),
+                "at": op.derived_center.to_array(),
+                "rotation": op.derived_rotation_deg,
+                "outline": outline,
+                "tag": op.label,
+                "block": "",
+                "blast": op.blast,
+                "source": format!("{:?}", op.width.source).to_lowercase()
+            })
+        })
+        .collect();
+
+    let stairs: Vec<serde_json::Value> = doc
+        .building
+        .stairs
+        .values()
+        .map(|st| {
+            let risers: u32 = st.flights.iter().map(|f| f.risers).sum();
+            let poly = st
+                .flights
+                .first()
+                .and_then(|f| {
+                    let d = (f.end - f.start).normalized()?;
+                    let n = d.perp_left().scale(0.5 * f.width_m);
+                    Some(vec![
+                        (f.start - n).to_array(),
+                        (f.end - n).to_array(),
+                        (f.end + n).to_array(),
+                        (f.start + n).to_array(),
+                    ])
+                })
+                .unwrap_or_default();
+            json!({
+                "key": st.label,
+                "floor": st.storey,
+                "to_floor": st.to_storey,
+                "polygon": poly,
+                "risers": risers,
+                "riser_m": st.riser.value,
+                "tread_m": st.tread.value,
+                "width_m": st.width.value,
+                "flights": [],
+                "rise_total_m": normalize_zero((risers as f64) * st.riser.value),
+                "source": format!("{:?}", st.riser.source).to_lowercase(),
+                "tread_drawn_m": st.tread.value,
+                "railing_id": null,
+                "railings": [],
+                "confidence": format!("{:?}", st.riser.confidence).to_lowercase()
+            })
+        })
+        .collect();
+
+    let railings: Vec<serde_json::Value> = doc
+        .building
+        .railings
+        .values()
+        .map(|r| {
+            json!({
+                "key": r.label,
+                "floor": r.storey,
+                "points": r.points.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+                "height_m": r.height.value,
+                "at": r.at,
+                "room": r.room,
+                "layer": ""
+            })
+        })
+        .collect();
+
+    let mut dimensions = Vec::new();
+    let mut mismatches = Vec::new();
+    for (did, rec) in &doc.drafting {
+        if let DraftingGeometry::Dimension {
+            p1,
+            p2,
+            drawn_value,
+            written_override,
+            flagged_manual_override,
+            ..
+        } = &rec.geometry
+        {
+            let scale = doc.units.scale_to_meters();
+            let drawn_m = normalize_zero(drawn_value * scale);
+            let written_m = written_override
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|v| normalize_zero(if v > 20.0 { v * 0.01 } else { v }));
+            let mismatch = *flagged_manual_override
+                || written_m
+                    .map(|wm| (wm - drawn_m).abs() > (0.02 * drawn_m).max(0.02))
+                    .unwrap_or(false);
+            if mismatch {
+                if let Some(wm) = written_m {
+                    mismatches.push(json!({
+                        "key": did,
+                        "floor": "F0",
+                        "drawn_m": drawn_m,
+                        "written_m": wm,
+                        "written": written_override,
+                        "a": [p1.x * scale, p1.y * scale],
+                        "b": [p2.x * scale, p2.y * scale]
+                    }));
+                }
+            }
+            dimensions.push(json!({
+                "key": did,
+                "floor": "F0",
+                "a": [p1.x * scale, p1.y * scale],
+                "b": [p2.x * scale, p2.y * scale],
+                "drawn_m": drawn_m,
+                "written": written_override,
+                "written_m": written_m,
+                "mismatch": mismatch
+            }));
+        }
+    }
+
+    let hidden_layers: Vec<String> = doc
+        .layers
+        .values()
+        .filter(|l| !l.visible || l.frozen)
+        .map(|l| l.name.clone())
+        .collect();
+
+    json!({
+        "units": doc.units.as_str(),
+        "scale_to_m": doc.units.scale_to_meters(),
+        "units_source": "canonical_document",
+        "floors": floors,
+        "rooms": rooms,
+        "openings": openings,
+        "walls": walls,
+        "stairs": stairs,
+        "railings": railings,
+        "levels": [],
+        "dimensions": dimensions,
+        "mismatches": mismatches,
+        "notes": [],
+        "area_statements": [],
+        "confidence": {},
+        "section_levels": [],
+        "section_guards": [],
+        "section_headroom": [],
+        "apartments": [],
+        "hidden_layers": hidden_layers
+    })
+}
+
+fn storey_bbox_2d(doc: &CanonicalDocument, storey_id: &str) -> [f64; 4] {
+    let mut b = crate::math::BBox2::empty();
+    for w in doc.building.walls.values() {
+        if w.storey == storey_id {
+            for c in &w.axis {
+                b = b.union(&c.bbox());
+            }
+        }
+    }
+    for sp in doc.building.spaces.values() {
+        if sp.storey == storey_id {
+            for &pt in &sp.polygon {
+                b.include_point(pt);
+            }
+        }
+    }
+    for sl in doc.building.slabs.values() {
+        if sl.storey == storey_id {
+            for c in &sl.outline {
+                b = b.union(&c.bbox());
+            }
+        }
+    }
+    if b.is_valid() {
+        [
+            normalize_zero(b.min.x),
+            normalize_zero(b.min.y),
+            normalize_zero(b.max.x),
+            normalize_zero(b.max.y),
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
