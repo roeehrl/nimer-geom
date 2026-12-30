@@ -1976,3 +1976,584 @@ fn test_51_coplanar_sliding_door_cutout_and_storey_sill() {
         win_el.bbox.min[2]
     );
 }
+
+#[test]
+fn test_52_reconstruct_preserves_1_37_deg_angled_wall() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    let wall_layer = Layer {
+        id: deterministic_id("layer:angled_walls"),
+        name: "A-WALL".into(),
+        color_rgba: [255, 255, 255, 255],
+        line_weight_mm: 0.30,
+        linetype: "CONTINUOUS".into(),
+        visible: true,
+        locked: false,
+        frozen: false,
+        plottable: true,
+    };
+    let lid = wall_layer.id.clone();
+    doc.layers.insert(lid.clone(), wall_layer);
+
+    // Build an angled facade wall at exactly 1.37 deg (0.20 m thick, 6.0 m long)
+    // alongside an orthogonal reference line at 0 deg located within 0.25 m
+    // so the old 0.05 (~2.86 deg) tolerance would have falsely paired them.
+    let target_deg = 1.37_f64;
+    let rad = target_deg.to_radians();
+    let dir = nimer_geom::math::Vec2::new(rad.cos(), rad.sin());
+    let norm = dir.perp_left();
+    let thick = 0.20_f64;
+    let len = 6.0_f64;
+    let a0 = Point2::new(0.0, 0.0);
+    let a1 = a0 + dir.scale(len);
+    let b0 = a0 + norm.scale(thick);
+    let b1 = a1 + norm.scale(thick);
+
+    let segs = [
+        // Angled 1.37 deg wall pair
+        (a0, a1),
+        (b0, b1),
+        // Orthogonal wall pair well separated at y = 3.0 m
+        (Point2::new(0.0, 3.0), Point2::new(6.0, 3.0)),
+        (Point2::new(0.0, 3.20), Point2::new(6.0, 3.20)),
+        // West and East closing walls (orthogonal)
+        (Point2::new(0.0, 0.0), Point2::new(0.0, 3.20)),
+        (Point2::new(0.20, 0.0), Point2::new(0.20, 3.20)),
+        (Point2::new(5.80, 0.0), Point2::new(5.80, 3.20)),
+        (Point2::new(6.00, 0.0), Point2::new(6.00, 3.20)),
+        // Distractor orthogonal line very close to the angled wall (0.14 m away at x=0)
+        // Must NOT pair with the 1.37 deg facade line!
+        (Point2::new(0.0, 0.14), Point2::new(5.5, 0.14)),
+    ];
+
+    for (i, (p0, p1)) in segs.iter().enumerate() {
+        doc.drafting.insert(
+            format!("ANG_{i}"),
+            DraftingRecord::new(
+                format!("ANG_{i}"),
+                lid.clone(),
+                DraftingGeometry::Line {
+                    curve: Curve2::Line(Line2::new(*p0, *p1)),
+                },
+            ),
+        );
+    }
+
+    let rep = reconstruct_building(&mut doc, &ReconstructOptions::default());
+    assert_eq!(rep.walls_created, 4);
+    assert_eq!(rep.spaces_closed, 1);
+
+    let mut found_angled = false;
+    for w in doc.building.walls.values() {
+        let l = w.primary_line().unwrap();
+        let d = l.direction().unwrap();
+        let ang_deg = d.y.atan2(d.x).to_degrees().rem_euclid(180.0);
+        let diff = (ang_deg - target_deg)
+            .abs()
+            .min((ang_deg - (180.0 - target_deg)).abs());
+        if diff < 0.01 {
+            found_angled = true;
+            assert!(
+                (w.thickness.value - thick).abs() < 0.005,
+                "angled wall thickness should stay ~0.20 m, got {}",
+                w.thickness.value
+            );
+        }
+    }
+    assert!(
+        found_angled,
+        "1.37 deg angled facade wall must be preserved verbatim through reconstruct_building"
+    );
+    assert_eq!(rep.unpaired_line_ids.len(), 1);
+    assert_eq!(rep.unpaired_line_ids[0], "ANG_8");
+}
+
+#[test]
+fn test_53_reconstruct_uses_unknown_opaque_proxy_lines() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    let wall_layer = Layer {
+        id: deterministic_id("layer:proxy_walls"),
+        name: "A-WALL".into(),
+        color_rgba: [255, 255, 255, 255],
+        line_weight_mm: 0.30,
+        linetype: "CONTINUOUS".into(),
+        visible: true,
+        locked: false,
+        frozen: false,
+        plottable: true,
+    };
+    let lid = wall_layer.id.clone();
+    doc.layers.insert(lid.clone(), wall_layer);
+
+    // 4 walls encoded solely as AEC proxy entities (`UnknownOpaque.proxy_lines`),
+    // plus one proxy door on the South wall and a room label inside.
+    let proxy_walls = [
+        (
+            "PX_S",
+            "AEC_WALL",
+            vec![
+                Line2::new(Point2::new(0.0, 0.0), Point2::new(4.0, 0.0)),
+                Line2::new(Point2::new(0.0, 0.20), Point2::new(4.0, 0.20)),
+            ],
+        ),
+        (
+            "PX_N",
+            "AEC_WALL",
+            vec![
+                Line2::new(Point2::new(0.0, 3.0), Point2::new(4.0, 3.0)),
+                Line2::new(Point2::new(0.0, 3.20), Point2::new(4.0, 3.20)),
+            ],
+        ),
+        (
+            "PX_W",
+            "PROXY_WALL_ENTITY",
+            vec![
+                Line2::new(Point2::new(0.0, 0.0), Point2::new(0.0, 3.20)),
+                Line2::new(Point2::new(0.20, 0.0), Point2::new(0.20, 3.20)),
+            ],
+        ),
+        (
+            "PX_E",
+            "PROXY_WALL_ENTITY",
+            vec![
+                Line2::new(Point2::new(3.80, 0.0), Point2::new(3.80, 3.20)),
+                Line2::new(Point2::new(4.00, 0.0), Point2::new(4.00, 3.20)),
+            ],
+        ),
+    ];
+    for (id, etype, lines) in proxy_walls {
+        doc.drafting.insert(
+            id.into(),
+            DraftingRecord::new(
+                id.into(),
+                lid.clone(),
+                DraftingGeometry::UnknownOpaque {
+                    original_entity_type: etype.into(),
+                    bbox: None,
+                    proxy_lines: lines,
+                },
+            ),
+        );
+    }
+
+    doc.drafting.insert(
+        "PX_DOOR".into(),
+        DraftingRecord::new(
+            "PX_DOOR".into(),
+            lid.clone(),
+            DraftingGeometry::UnknownOpaque {
+                original_entity_type: "AEC_DOOR".into(),
+                bbox: None,
+                proxy_lines: vec![
+                    Line2::new(Point2::new(1.55, 0.0), Point2::new(2.45, 0.0)),
+                    Line2::new(Point2::new(1.55, 0.20), Point2::new(2.45, 0.20)),
+                ],
+            },
+        ),
+    );
+
+    doc.drafting.insert(
+        "TXT_PX".into(),
+        DraftingRecord::new(
+            "TXT_PX".into(),
+            lid,
+            DraftingGeometry::Text {
+                position: Point2::new(2.0, 1.6),
+                height: 0.20,
+                rotation_rad: 0.0,
+                raw_text: "סלון".into(),
+                style: "STANDARD".into(),
+            },
+        ),
+    );
+
+    let rep = reconstruct_building(&mut doc, &ReconstructOptions::default());
+    assert_eq!(rep.walls_created, 4);
+    assert_eq!(rep.openings_hosted, 1);
+    assert_eq!(rep.spaces_closed, 1);
+
+    let op = doc.building.openings.values().next().unwrap();
+    assert_eq!(op.kind, OpeningKind::Door);
+    assert!((op.width.value - 0.90).abs() < 0.01);
+
+    // Every UnknownOpaque record remains preserved and Foreign-locked!
+    for id in ["PX_S", "PX_N", "PX_W", "PX_E", "PX_DOOR"] {
+        assert!(doc.drafting[id].is_locked());
+        assert_eq!(
+            doc.drafting[id].lock.as_ref().unwrap().why,
+            LockReason::Foreign
+        );
+    }
+}
+
+#[test]
+fn test_54_free_shape_outward_normals_and_materials_in_display_list_and_glb() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F0".into(),
+        Storey {
+            id: "F0".into(),
+            name: BilingualText::new("קומת קרקע", "Ground Floor"),
+            order: 0,
+            elevation: Val::from_drawing(0.0),
+            floor_to_floor: Val::from_drawing(3.0),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+
+    // Build a closed box whose faces are deliberately wound INWARD with custom materials.
+    let (mut solid, _) = FaceSet::make_box(Point3::new(1.0, 2.0, 0.0), 2.0, 1.5, 3.0, None);
+    assert!(solid.is_closed_manifold());
+    let fids: Vec<u32> = solid.faces.keys().copied().collect();
+    for (idx, fid) in fids.into_iter().enumerate() {
+        let f = solid.faces.get_mut(&fid).unwrap();
+        f.plane.normal = Vec3::new(-f.plane.normal.x, -f.plane.normal.y, -f.plane.normal.z);
+        f.plane.d = -f.plane.d;
+        f.outer_loop.reverse();
+        f.front_material = Some(if idx == 0 {
+            "mat_glass".into()
+        } else {
+            "mat_custom_shell".into()
+        });
+    }
+
+    // Also add an open proxy 3D shell (single angled quad) with its own material.
+    let mut shell = FaceSet::new();
+    shell.add_face_from_points(
+        &[
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(6.0, 0.0, 0.0),
+            Point3::new(6.0, 1.0, 1.0),
+            Point3::new(5.0, 1.0, 1.0),
+        ],
+        &[],
+        Some("mat_proxy_panel".into()),
+        1.0e-5,
+    );
+
+    doc.shapes.insert(
+        "SH_SOLID".into(),
+        nimer_geom::document::FreeShape {
+            id: "SH_SOLID".into(),
+            label: "ProxySolid".into(),
+            storey: Some("F0".into()),
+            faces: solid,
+            smart: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.shapes.insert(
+        "SH_SHELL".into(),
+        nimer_geom::document::FreeShape {
+            id: "SH_SHELL".into(),
+            label: "OpenShell".into(),
+            storey: Some("F0".into()),
+            faces: shell,
+            smart: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    // 1. Check DisplayList preserves both FreeShapes, materials, and outward normals.
+    let dl = compile_display_list(&doc);
+    let shape_ids: Vec<&str> = dl
+        .elements
+        .iter()
+        .filter(|e| e.kind == "free_shape")
+        .map(|e| e.entity_id.as_str())
+        .collect();
+    assert_eq!(shape_ids.len(), 2);
+
+    let batch_mats: Vec<&str> = dl
+        .batches_3d
+        .iter()
+        .map(|b| b.material_id.as_str())
+        .collect();
+    assert!(batch_mats.contains(&"mat_glass"));
+    assert!(batch_mats.contains(&"mat_custom_shell"));
+    assert!(batch_mats.contains(&"mat_proxy_panel"));
+
+    // Verify signed volume of SH_SOLID batches in DisplayList is positive (outward normals!)
+    let mut signed_vol6 = 0.0_f64;
+    for b in dl
+        .batches_3d
+        .iter()
+        .filter(|b| b.material_id == "mat_glass" || b.material_id == "mat_custom_shell")
+    {
+        for tri in b.indices_u32.chunks_exact(3) {
+            let p = |i: u32| {
+                let k = (i as usize) * 3;
+                Vec3::new(
+                    b.positions_f32[k] as f64,
+                    b.positions_f32[k + 1] as f64,
+                    b.positions_f32[k + 2] as f64,
+                )
+            };
+            let (v0, v1, v2) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            signed_vol6 += v0.dot(v1.cross(v2));
+            // Verify vertex normal aligns with geometric outward normal!
+            let k0 = (tri[0] as usize) * 3;
+            let n = Vec3::new(
+                b.normals_f32[k0] as f64,
+                b.normals_f32[k0 + 1] as f64,
+                b.normals_f32[k0 + 2] as f64,
+            );
+            assert!((n.length() - 1.0).abs() < 1.0e-3);
+            assert!(n.dot((v1 - v0).cross(v2 - v0)) > 0.0);
+        }
+    }
+    assert!(
+        signed_vol6 > 50.0,
+        "closed solid expected outward positive volume 6*9=54, got {signed_vol6}"
+    );
+
+    // 2. Check GLB preserves all three material primitives and valid structure.
+    let glb = export_glb(&doc, Some("F0"));
+    assert_eq!(&glb[0..4], b"glTF");
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    assert_eq!(&glb[16..20], b"JSON");
+    let gltf: serde_json::Value =
+        serde_json::from_slice(&glb[20..20 + json_len]).expect("valid glTF JSON");
+    let mats: Vec<&str> = gltf["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(mats.len(), 3);
+    assert!(mats.contains(&"mat_glass"));
+    assert!(mats.contains(&"mat_custom_shell"));
+    assert!(mats.contains(&"mat_proxy_panel"));
+    assert_eq!(gltf["meshes"][0]["primitives"].as_array().unwrap().len(), 3);
+    let glass_mat = gltf["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "mat_glass")
+        .unwrap();
+    assert_eq!(glass_mat["alphaMode"], "BLEND");
+}
+
+#[test]
+fn test_55_storey_orphan_validator_and_file_report_warning() {
+    let mut doc = build_synthetic_apartment();
+    assert!(doc.validate_storey_refs().is_ok());
+    assert!(doc.make_file_report("json", "validate").warnings.is_empty());
+
+    // Inject an orphaned storey ref into every building collection and shapes.
+    doc.building.walls.insert(
+        "ORPH_W".into(),
+        Wall {
+            id: "ORPH_W".into(),
+            label: "W_ORPH".into(),
+            storey: "F_GHOST".into(),
+            axis: vec![Curve2::Line(Line2::new(
+                Point2::new(0.0, 0.0),
+                Point2::new(1.0, 0.0),
+            ))],
+            thickness: Val::from_drawing(0.2),
+            base: Val::from_drawing(0.0),
+            height: Val::from_drawing(2.7),
+            exterior: Val::from_drawing(false),
+            role: Val::from_drawing(WallRole::Partition),
+            joins: Vec::new(),
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.openings.insert(
+        "ORPH_O".into(),
+        Opening {
+            id: "ORPH_O".into(),
+            label: "O_ORPH".into(),
+            storey: "F_GHOST".into(),
+            host: "ORPH_W".into(),
+            offset: 0.5,
+            kind: OpeningKind::Door,
+            width: Val::from_drawing(0.9),
+            clear_width: None,
+            height: Val::from_drawing(2.1),
+            sill: Val::from_drawing(0.0),
+            swing: None,
+            blast: false,
+            derived_center: Point2::new(0.5, 0.0),
+            derived_rotation_deg: 0.0,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.slabs.insert(
+        "ORPH_SL".into(),
+        nimer_geom::document::Slab {
+            id: "ORPH_SL".into(),
+            label: "SL_ORPH".into(),
+            storey: "F_GHOST".into(),
+            outline: Vec::new(),
+            thickness: Val::from_drawing(0.2),
+            top_offset: 0.0,
+            holes: Vec::new(),
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.roofs.insert(
+        "ORPH_RF".into(),
+        nimer_geom::document::Roof {
+            id: "ORPH_RF".into(),
+            label: "RF_ORPH".into(),
+            storey: "F_GHOST".into(),
+            outline: Vec::new(),
+            form: nimer_geom::document::RoofForm::Flat,
+            pitch: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.stairs.insert(
+        "ORPH_ST".into(),
+        nimer_geom::document::Stair {
+            id: "ORPH_ST".into(),
+            label: "ST_ORPH".into(),
+            storey: "F0".into(),
+            to_storey: Some("F_GHOST".into()),
+            flights: Vec::new(),
+            riser: Val::from_drawing(0.17),
+            tread: Val::from_drawing(0.28),
+            width: Val::from_drawing(1.0),
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.railings.insert(
+        "ORPH_RL".into(),
+        nimer_geom::document::Railing {
+            id: "ORPH_RL".into(),
+            label: "RL_ORPH".into(),
+            storey: "F_GHOST".into(),
+            points: Vec::new(),
+            height: Val::from_drawing(1.05),
+            at: "balcony".into(),
+            room: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.fixtures.insert(
+        "ORPH_FX".into(),
+        nimer_geom::document::Fixture {
+            id: "ORPH_FX".into(),
+            label: "FX_ORPH".into(),
+            storey: "F_GHOST".into(),
+            kind: "chair".into(),
+            room: None,
+            position: Point2::new(0.0, 0.0),
+            rotation_deg: 0.0,
+            width_m: 0.5,
+            depth_m: 0.5,
+            height_m: None,
+            sill_m: 0.0,
+        },
+    );
+    doc.building.spaces.insert(
+        "ORPH_SP".into(),
+        Space {
+            id: "ORPH_SP".into(),
+            label: "SP_ORPH".into(),
+            storey: "F_GHOST".into(),
+            name: "Orphan".into(),
+            boundary: Vec::new(),
+            polygon: Vec::new(),
+            area_m2: 0.0,
+            min_width_m: 0.0,
+            use_kind: Val::from_drawing("unknown".into()),
+            wet_kind: None,
+            mech_vent: false,
+            ceiling: Val::from_default(2.6),
+            stated_area: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.shapes.insert(
+        "ORPH_SH".into(),
+        nimer_geom::document::FreeShape {
+            id: "ORPH_SH".into(),
+            label: "SH_ORPH".into(),
+            storey: Some("F_GHOST".into()),
+            faces: FaceSet::new(),
+            smart: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    // Shape with storey: None is intentionally NOT an orphan.
+    doc.shapes.insert(
+        "GLOBAL_SH".into(),
+        nimer_geom::document::FreeShape {
+            id: "GLOBAL_SH".into(),
+            label: "SH_GLOBAL".into(),
+            storey: None,
+            faces: FaceSet::new(),
+            smart: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    let orphans = doc.validate_storey_refs().unwrap_err();
+    assert_eq!(orphans.len(), 9);
+    let cols: Vec<&str> = orphans.iter().map(|o| o.collection.as_str()).collect();
+    for expected in [
+        "walls",
+        "openings",
+        "slabs",
+        "roofs",
+        "stairs.to_storey",
+        "railings",
+        "fixtures",
+        "spaces",
+        "shapes",
+    ] {
+        assert!(
+            cols.contains(&expected),
+            "missing orphan collection {expected}"
+        );
+    }
+    let report = doc.make_file_report("json", "validate");
+    assert_eq!(report.warnings.len(), 9);
+}
+
+#[test]
+fn test_56_v024_json_payload_backwards_compatibility() {
+    let fixture_json = json!({
+        "id": "FX1",
+        "label": "FX1",
+        "storey": "F0",
+        "kind": "sofa",
+        "room": null,
+        "position": [1.0, 2.0],
+        "rotation_deg": 0.0,
+        "width_m": 2.0,
+        "depth_m": 0.85
+    });
+    let fx: nimer_geom::document::Fixture =
+        serde_json::from_value(fixture_json).expect("v0.2.4 Fixture JSON must deserialize");
+    assert_eq!(fx.height_m, None);
+    assert_eq!(fx.sill_m, 0.0);
+
+    let slab_json = json!({
+        "id": "SL1",
+        "label": "SL1",
+        "storey": "F0",
+        "outline": [],
+        "thickness": { "value": 0.2, "source": "drawing", "confidence": "high", "confirmed": null },
+        "holes": [],
+        "refs": [],
+        "lock": null
+    });
+    let sl: nimer_geom::document::Slab =
+        serde_json::from_value(slab_json).expect("v0.2.4 Slab JSON must deserialize");
+    assert_eq!(sl.top_offset, 0.0);
+}

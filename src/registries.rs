@@ -452,7 +452,7 @@ impl CommandRegistry {
     pub fn register(&mut self, spec: CommandSpec) {
         for alias in &spec.aliases {
             self.alias_to_name
-                .insert(alias.to_lowercase(), spec.name.clone());
+                .insert(alias.to_ascii_lowercase(), spec.name.clone());
         }
         self.commands.insert(spec.name.clone(), spec);
     }
@@ -461,7 +461,7 @@ impl CommandRegistry {
         if let Some(s) = self.commands.get(name_or_alias) {
             return Some(s);
         }
-        let lower = name_or_alias.to_lowercase();
+        let lower = name_or_alias.to_ascii_lowercase();
         if let Some(canonical) = self.alias_to_name.get(&lower) {
             return self.commands.get(canonical);
         }
@@ -831,7 +831,7 @@ impl CheckRegistry {
                     if op.kind != OpeningKind::Door {
                         continue;
                     }
-                    let lbl_low = op.label.to_lowercase();
+                    let lbl_low = op.label.to_ascii_lowercase();
                     let is_exit = "exit|entrance|entry|main|כניסה|יציאה"
                         .split('|')
                         .any(|t| lbl_low.contains(t));
@@ -870,52 +870,37 @@ impl CheckRegistry {
                     match &op.clear_width {
                         Some(cw) => {
                             if cw.value + 1.0e-6 < req {
-                                out.push(LiveFinding {
-                                    check_id: "check.door_clear_width".into(),
-                                    key: format!("door_clear_width:{}", op.label),
-                                    clause: clause.into(),
-                                    severity: "fail".into(),
-                                    entity_id: op.id.clone(),
-                                    measured: Some(cw.value),
-                                    required: Some(req),
-                                    title: BilingualText::new(
-                                        format!(
-                                            "רוחב פנוי בדלת {} קטן מהנדרש ({:.2} מ׳ < {:.2} מ׳)",
-                                            op.label, cw.value, req
-                                        ),
-                                        format!(
-                                            "Door {} clear width below minimum ({:.2}m < {:.2}m)",
-                                            op.label, cw.value, req
-                                        ),
+                                push_finding(
+                                    &mut out,
+                                    ("check.door_clear_width", clause, "fail"),
+                                    ("door_clear_width:", &op.label, &op.id),
+                                    (Some(cw.value), Some(req)),
+                                    format!(
+                                        "רוחב פנוי בדלת {} קטן מהנדרש ({:.2} מ׳ < {:.2} מ׳)",
+                                        op.label, cw.value, req
                                     ),
-                                    requires_ai_recheck: false,
-                                });
+                                    format!(
+                                        "Door {} clear width below minimum ({:.2}m < {:.2}m)",
+                                        op.label, cw.value, req
+                                    ),
+                                );
                             }
                         }
                         None => {
                             // Clear width is never equated to nominal width without evidence!
                             // Standard frame allowance is ~10-12 cm, so warn when nominal width < req + 0.12.
                             if op.width.value < req + 0.12 {
-                                out.push(LiveFinding {
-                                    check_id: "check.door_clear_width".into(),
-                                    key: format!("door_clear_width_unknown:{}", op.label),
-                                    clause: clause.into(),
-                                    severity: "gap".into(),
-                                    entity_id: op.id.clone(),
-                                    measured: None,
-                                    required: Some(req),
-                                    title: BilingualText::new(
-                                        format!(
-                                            "רוחב פנוי נטו בדלת {} אינו מצוין בשרטוט",
-                                            op.label
-                                        ),
-                                        format!(
-                                            "Door {} net clear width is not evidenced in drawing",
-                                            op.label
-                                        ),
+                                push_finding(
+                                    &mut out,
+                                    ("check.door_clear_width", clause, "gap"),
+                                    ("door_clear_width_unknown:", &op.label, &op.id),
+                                    (None, Some(req)),
+                                    format!("רוחב פנוי נטו בדלת {} אינו מצוין בשרטוט", op.label),
+                                    format!(
+                                        "Door {} net clear width is not evidenced in drawing",
+                                        op.label
                                     ),
-                                    requires_ai_recheck: false,
-                                });
+                                );
                             }
                         }
                     }
@@ -944,48 +929,36 @@ impl CheckRegistry {
                     let (min_area, min_w) =
                         crate::solver::default_room_minimums(&sp.use_kind.value);
                     if min_area > 0.0 && sp.area_m2 + 1.0e-4 < min_area {
-                        out.push(LiveFinding {
-                            check_id: "check.space_minimums".into(),
-                            key: format!("room_area:{}", sp.label),
-                            clause: "ת״ש 2.04".into(),
-                            severity: "fail".into(),
-                            entity_id: sp.id.clone(),
-                            measured: Some(sp.area_m2),
-                            required: Some(min_area),
-                            title: BilingualText::new(
-                                format!(
-                                    "שטח החדר {} קטן מהמותר ({:.2} מ״ר < {:.2} מ״ר)",
-                                    sp.name, sp.area_m2, min_area
-                                ),
-                                format!(
-                                    "Room '{}' area below minimum ({:.2} m² < {:.2} m²)",
-                                    sp.name, sp.area_m2, min_area
-                                ),
+                        push_finding(
+                            &mut out,
+                            ("check.space_minimums", "ת״ש 2.04", "fail"),
+                            ("room_area:", &sp.label, &sp.id),
+                            (Some(sp.area_m2), Some(min_area)),
+                            format!(
+                                "שטח החדר {} קטן מהמותר ({:.2} מ״ר < {:.2} מ״ר)",
+                                sp.name, sp.area_m2, min_area
                             ),
-                            requires_ai_recheck: false,
-                        });
+                            format!(
+                                "Room '{}' area below minimum ({:.2} m² < {:.2} m²)",
+                                sp.name, sp.area_m2, min_area
+                            ),
+                        );
                     }
                     if min_w > 0.0 && sp.min_width_m > 0.0 && sp.min_width_m + 1.0e-4 < min_w {
-                        out.push(LiveFinding {
-                            check_id: "check.space_minimums".into(),
-                            key: format!("room_width:{}", sp.label),
-                            clause: "ת״ש 2.04".into(),
-                            severity: "fail".into(),
-                            entity_id: sp.id.clone(),
-                            measured: Some(sp.min_width_m),
-                            required: Some(min_w),
-                            title: BilingualText::new(
-                                format!(
-                                    "רוחב מזערי ב־{} קטן מהנדרש ({:.2} מ׳ < {:.2} מ׳)",
-                                    sp.name, sp.min_width_m, min_w
-                                ),
-                                format!(
-                                    "Space '{}' width below minimum ({:.2}m < {:.2}m)",
-                                    sp.name, sp.min_width_m, min_w
-                                ),
+                        push_finding(
+                            &mut out,
+                            ("check.space_minimums", "ת״ש 2.04", "fail"),
+                            ("room_width:", &sp.label, &sp.id),
+                            (Some(sp.min_width_m), Some(min_w)),
+                            format!(
+                                "רוחב מזערי ב־{} קטן מהנדרש ({:.2} מ׳ < {:.2} מ׳)",
+                                sp.name, sp.min_width_m, min_w
                             ),
-                            requires_ai_recheck: false,
-                        });
+                            format!(
+                                "Space '{}' width below minimum ({:.2}m < {:.2}m)",
+                                sp.name, sp.min_width_m, min_w
+                            ),
+                        );
                     }
                 }
                 out
@@ -1008,35 +981,23 @@ impl CheckRegistry {
                         continue;
                     }
                     if !sp.ceiling.may_support_finding() {
-                        out.push(LiveFinding {
-                            check_id: "check.ceiling_height".into(),
-                            key: format!("ceiling_missing_section:{}", sp.label),
-                            clause: "ת״ש 2.03".into(),
-                            severity: "gap".into(),
-                            entity_id: sp.id.clone(),
-                            measured: None,
-                            required: Some(2.50),
-                            title: BilingualText::new(
-                                format!("מידע חסר: גובה החדר {} מבוסס על ברירת מחדל בלבד (יש להוסיף חתך)", sp.name),
-                                format!("Missing information: room '{}' ceiling height is a default (section required)", sp.name),
-                            ),
-                            requires_ai_recheck: false,
-                        });
+                        push_finding(
+                            &mut out,
+                            ("check.ceiling_height", "ת״ש 2.03", "gap"),
+                            ("ceiling_missing_section:", &sp.label, &sp.id),
+                            (None, Some(2.50)),
+                            format!("מידע חסר: גובה החדר {} מבוסס על ברירת מחדל בלבד (יש להוסיף חתך)", sp.name),
+                            format!("Missing information: room '{}' ceiling height is a default (section required)", sp.name),
+                        );
                     } else if sp.ceiling.value + 1.0e-4 < 2.50 {
-                        out.push(LiveFinding {
-                            check_id: "check.ceiling_height".into(),
-                            key: format!("ceiling_height:{}", sp.label),
-                            clause: "ת״ש 2.03".into(),
-                            severity: "fail".into(),
-                            entity_id: sp.id.clone(),
-                            measured: Some(sp.ceiling.value),
-                            required: Some(2.50),
-                            title: BilingualText::new(
-                                format!("גובה החדר {} נמוך מ־2.50 מ׳ ({:.2} מ׳)", sp.name, sp.ceiling.value),
-                                format!("Room '{}' ceiling height below 2.50m ({:.2}m)", sp.name, sp.ceiling.value),
-                            ),
-                            requires_ai_recheck: false,
-                        });
+                        push_finding(
+                            &mut out,
+                            ("check.ceiling_height", "ת״ש 2.03", "fail"),
+                            ("ceiling_height:", &sp.label, &sp.id),
+                            (Some(sp.ceiling.value), Some(2.50)),
+                            format!("גובה החדר {} נמוך מ־2.50 מ׳ ({:.2} מ׳)", sp.name, sp.ceiling.value),
+                            format!("Room '{}' ceiling height below 2.50m ({:.2}m)", sp.name, sp.ceiling.value),
+                        );
                     }
                 }
                 out
@@ -1057,26 +1018,20 @@ impl CheckRegistry {
                 let mut out = Vec::new();
                 for st in doc.building.stairs.values() {
                     if st.riser.value > 0.175 + 1.0e-4 {
-                        out.push(LiveFinding {
-                            check_id: "check.stair_geometry".into(),
-                            key: format!("stair_riser:{}", st.label),
-                            clause: "ת״ש 3.2.2.5".into(),
-                            severity: "fail".into(),
-                            entity_id: st.id.clone(),
-                            measured: Some(st.riser.value),
-                            required: Some(0.175),
-                            title: BilingualText::new(
-                                format!(
-                                    "רום מדרגה ב־{} גבוה מ־17.5 ס״מ ({:.3} מ׳)",
-                                    st.label, st.riser.value
-                                ),
-                                format!(
-                                    "Stair {} riser exceeds 0.175m ({:.3}m)",
-                                    st.label, st.riser.value
-                                ),
+                        push_finding(
+                            &mut out,
+                            ("check.stair_geometry", "ת״ש 3.2.2.5", "fail"),
+                            ("stair_riser:", &st.label, &st.id),
+                            (Some(st.riser.value), Some(0.175)),
+                            format!(
+                                "רום מדרגה ב־{} גבוה מ־17.5 ס״מ ({:.3} מ׳)",
+                                st.label, st.riser.value
                             ),
-                            requires_ai_recheck: false,
-                        });
+                            format!(
+                                "Stair {} riser exceeds 0.175m ({:.3}m)",
+                                st.label, st.riser.value
+                            ),
+                        );
                     }
                 }
                 out
@@ -1160,6 +1115,31 @@ impl EngineRegistries {
 // ===========================================================================
 
 #[inline(never)]
+fn push_finding(
+    out: &mut Vec<LiveFinding>,
+    meta: (&str, &str, &str),
+    ent: (&str, &str, &str),
+    vals: (Option<f64>, Option<f64>),
+    he: String,
+    en: String,
+) {
+    let mut key = String::with_capacity(ent.0.len() + ent.1.len());
+    key.push_str(ent.0);
+    key.push_str(ent.1);
+    out.push(LiveFinding {
+        check_id: meta.0.into(),
+        key,
+        clause: meta.1.into(),
+        severity: meta.2.into(),
+        entity_id: ent.2.into(),
+        measured: vals.0,
+        required: vals.1,
+        title: BilingualText::new(he, en),
+        requires_ai_recheck: false,
+    });
+}
+
+#[inline(never)]
 fn req_schema(pipe_fields: &str) -> Value {
     let mut map = serde_json::Map::new();
     let arr: Vec<Value> = pipe_fields
@@ -1171,21 +1151,30 @@ fn req_schema(pipe_fields: &str) -> Value {
     Value::Object(map)
 }
 
+#[inline(never)]
+fn bad_key(prefix: &str, key: &str, suffix: &str) -> CommandError {
+    let mut msg = String::with_capacity(prefix.len() + key.len() + suffix.len() + 2);
+    msg.push_str(prefix);
+    msg.push('\'');
+    msg.push_str(key);
+    msg.push('\'');
+    msg.push_str(suffix);
+    CommandError::bad_param(msg)
+}
+
 fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, CommandError> {
     v.get(key)
         .and_then(Value::as_str)
-        .ok_or_else(|| CommandError::bad_param(format!("missing string '{key}'")))
+        .ok_or_else(|| bad_key("missing string ", key, ""))
 }
 
 fn req_f64(v: &Value, key: &str) -> Result<f64, CommandError> {
     let x = v
         .get(key)
         .and_then(Value::as_f64)
-        .ok_or_else(|| CommandError::bad_param(format!("missing number '{key}'")))?;
+        .ok_or_else(|| bad_key("missing number ", key, ""))?;
     if !x.is_finite() {
-        return Err(CommandError::bad_param(format!(
-            "non-finite number '{key}'"
-        )));
+        return Err(bad_key("non-finite number ", key, ""));
     }
     Ok(normalize_zero(x))
 }
@@ -1201,11 +1190,9 @@ fn req_pt2(v: &Value, key: &str) -> Result<Point2, CommandError> {
     let arr = v
         .get(key)
         .and_then(Value::as_array)
-        .ok_or_else(|| CommandError::bad_param(format!("missing [x, y] '{key}'")))?;
+        .ok_or_else(|| bad_key("missing [x, y] ", key, ""))?;
     if arr.len() < 2 {
-        return Err(CommandError::bad_param(format!(
-            "point '{key}' needs 2 numbers"
-        )));
+        return Err(bad_key("point ", key, " needs 2 numbers"));
     }
     let x = arr[0]
         .as_f64()
@@ -1215,9 +1202,7 @@ fn req_pt2(v: &Value, key: &str) -> Result<Point2, CommandError> {
         .ok_or_else(|| CommandError::bad_param(key))?;
     let pt = Point2::new(x, y).normalized();
     if !pt.is_valid_range() {
-        return Err(CommandError::bad_param(format!(
-            "point '{key}' out of range"
-        )));
+        return Err(bad_key("point ", key, " out of range"));
     }
     Ok(pt)
 }
@@ -1226,11 +1211,9 @@ fn req_pt3(v: &Value, key: &str) -> Result<Point3, CommandError> {
     let arr = v
         .get(key)
         .and_then(Value::as_array)
-        .ok_or_else(|| CommandError::bad_param(format!("missing [x, y, z] '{key}'")))?;
+        .ok_or_else(|| bad_key("missing [x, y, z] ", key, ""))?;
     if arr.len() < 3 {
-        return Err(CommandError::bad_param(format!(
-            "point3 '{key}' needs 3 numbers"
-        )));
+        return Err(bad_key("point3 ", key, " needs 3 numbers"));
     }
     let p = Point3::new(
         arr[0]
@@ -1245,9 +1228,7 @@ fn req_pt3(v: &Value, key: &str) -> Result<Point3, CommandError> {
     )
     .normalized();
     if !p.is_valid_range() {
-        return Err(CommandError::bad_param(format!(
-            "point3 '{key}' out of range"
-        )));
+        return Err(bad_key("point3 ", key, " out of range"));
     }
     Ok(p)
 }
@@ -1256,11 +1237,9 @@ fn req_poly2(v: &Value, key: &str) -> Result<Vec<Point2>, CommandError> {
     let arr = v
         .get(key)
         .and_then(Value::as_array)
-        .ok_or_else(|| CommandError::bad_param(format!("missing polygon '{key}'")))?;
+        .ok_or_else(|| bad_key("missing polygon ", key, ""))?;
     if arr.len() < 3 {
-        return Err(CommandError::bad_param(format!(
-            "polygon '{key}' needs >= 3 points"
-        )));
+        return Err(bad_key("polygon ", key, " needs >= 3 points"));
     }
     let mut pts = Vec::with_capacity(arr.len());
     for item in arr {
@@ -1341,10 +1320,27 @@ fn find_opening_id(doc: &CanonicalDocument, key_or_id: &str) -> Result<Id, Comma
         .ok_or_else(|| CommandError::not_found("opening", key_or_id))
 }
 
+#[inline(never)]
+fn lock_why_str(w: crate::document::LockReason) -> &'static str {
+    use crate::document::LockReason::*;
+    match w {
+        ProtectedRoom => "ProtectedRoom",
+        Shaft => "Shaft",
+        Core => "Core",
+        LoadBearing => "LoadBearing",
+        Facade => "Facade",
+        Boundary => "Boundary",
+        Xref => "Xref",
+        Foreign => "Foreign",
+        Person => "Person",
+        StudioRule => "StudioRule",
+    }
+}
+
 fn check_wall_unlocked(w: &Wall) -> Result<(), CommandError> {
     if let Some(lock) = &w.lock {
         if lock.is_locked() {
-            return Err(CommandError::locked(&w.label, &format!("{:?}", lock.why)));
+            return Err(CommandError::locked(&w.label, lock_why_str(lock.why)));
         }
     }
     Ok(())
@@ -1356,13 +1352,14 @@ fn check_drafting_unlocked_and_editable(rec: &DraftingRecord) -> Result<(), Comm
     }
     if let Some(lock) = &rec.lock {
         if lock.is_locked() {
-            return Err(CommandError::locked(&rec.id, &format!("{:?}", lock.why)));
+            return Err(CommandError::locked(&rec.id, lock_why_str(lock.why)));
         }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn add_cmd(
     reg: &mut CommandRegistry,
     name: &str,
@@ -1577,7 +1574,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
             let sid = find_space_id(&d, req_str(p, "room")?)?;
             if let Some(lock) = &d.building.spaces[&sid].lock {
                 if lock.is_locked() {
-                    return Err(CommandError::locked(&sid, &format!("{:?}", lock.why)));
+                    return Err(CommandError::locked(&sid, lock_why_str(lock.why)));
                 }
             }
             let before = d.building.spaces.remove(&sid).unwrap().area_m2;

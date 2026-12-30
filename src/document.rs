@@ -780,6 +780,33 @@ pub struct FileReport {
     pub warnings: Vec<BilingualText>,
 }
 
+/// Identifies an entity whose `storey` (or `to_storey`) references a missing `Storey` ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanStoreyRef {
+    pub collection: String,
+    pub entity_id: Id,
+    pub label: String,
+    pub storey_id: Id,
+}
+
+#[inline(never)]
+fn push_orphan_warning(out: &mut Vec<BilingualText>, o: OrphanStoreyRef) {
+    let mut he = String::with_capacity(64);
+    he.push_str("קומה חסרה ");
+    he.push_str(&o.storey_id);
+    he.push_str(": ");
+    he.push_str(&o.collection);
+    he.push(' ');
+    he.push_str(&o.label);
+    let mut en = String::with_capacity(64);
+    en.push_str(&o.collection);
+    en.push_str(" '");
+    en.push_str(&o.label);
+    en.push_str("' missing storey '");
+    en.push_str(&o.storey_id);
+    en.push('\'');
+    out.push(BilingualText::new(he, en));
+}
 /// The single Canonical Document behind all 2D, 3D, companion, and compliance views.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalDocument {
@@ -838,6 +865,78 @@ impl CanonicalDocument {
         sha256_hex(&bytes)
     }
 
+    /// Returns every entity across all `building` collections (`walls`, `openings`,
+    /// `slabs`, `roofs`, `stairs` including `to_storey`, `railings`, `fixtures`, `spaces`)
+    /// and `shapes` whose `storey` ID is absent from `building.storeys`.
+    #[inline(never)]
+    pub fn find_orphaned_storeys(&self) -> Vec<OrphanStoreyRef> {
+        #[inline(never)]
+        fn push_if_missing(
+            storeys: &BTreeMap<Id, Storey>,
+            out: &mut Vec<OrphanStoreyRef>,
+            collection: &str,
+            id: &str,
+            label: &str,
+            sid: &str,
+        ) {
+            if !storeys.contains_key(sid) {
+                out.push(OrphanStoreyRef {
+                    collection: collection.into(),
+                    entity_id: id.into(),
+                    label: label.into(),
+                    storey_id: sid.into(),
+                });
+            }
+        }
+
+        let mut o = Vec::new();
+        let s = &self.building.storeys;
+        for (id, w) in &self.building.walls {
+            push_if_missing(s, &mut o, "walls", id, &w.label, &w.storey);
+        }
+        for (id, op) in &self.building.openings {
+            push_if_missing(s, &mut o, "openings", id, &op.label, &op.storey);
+        }
+        for (id, sl) in &self.building.slabs {
+            push_if_missing(s, &mut o, "slabs", id, &sl.label, &sl.storey);
+        }
+        for (id, rf) in &self.building.roofs {
+            push_if_missing(s, &mut o, "roofs", id, &rf.label, &rf.storey);
+        }
+        for (id, st) in &self.building.stairs {
+            push_if_missing(s, &mut o, "stairs", id, &st.label, &st.storey);
+            if let Some(to_sid) = &st.to_storey {
+                push_if_missing(s, &mut o, "stairs.to_storey", id, &st.label, to_sid);
+            }
+        }
+        for (id, rl) in &self.building.railings {
+            push_if_missing(s, &mut o, "railings", id, &rl.label, &rl.storey);
+        }
+        for (id, fx) in &self.building.fixtures {
+            push_if_missing(s, &mut o, "fixtures", id, &fx.label, &fx.storey);
+        }
+        for (id, sp) in &self.building.spaces {
+            push_if_missing(s, &mut o, "spaces", id, &sp.label, &sp.storey);
+        }
+        for (id, sh) in &self.shapes {
+            if let Some(sid) = &sh.storey {
+                push_if_missing(s, &mut o, "shapes", id, &sh.label, sid);
+            }
+        }
+        o
+    }
+
+    /// Validates that every `storey` reference across `building` and `shapes`
+    /// resolves to an existing entry in `building.storeys`.
+    pub fn validate_storey_refs(&self) -> Result<(), Vec<OrphanStoreyRef>> {
+        let orphans = self.find_orphaned_storeys();
+        if orphans.is_empty() {
+            Ok(())
+        } else {
+            Err(orphans)
+        }
+    }
+
     /// Generates a summary `FileReport` reflecting understood vs `UnknownOpaque` records.
     pub fn make_file_report(&self, format: &str, operation: &str) -> FileReport {
         let mut understood = 0usize;
@@ -876,6 +975,11 @@ impl CanonicalDocument {
             + self.building.roofs.len()
             + self.building.stairs.len();
 
+        let mut warnings = Vec::new();
+        for o in self.find_orphaned_storeys() {
+            push_orphan_warning(&mut warnings, o);
+        }
+
         FileReport {
             codec: "nimer-geom".into(),
             codec_version: ENGINE_VERSION.into(),
@@ -890,7 +994,7 @@ impl CanonicalDocument {
             },
             items,
             font_substitutions: Vec::new(),
-            warnings: Vec::new(),
+            warnings,
         }
     }
 

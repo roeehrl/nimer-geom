@@ -59,7 +59,7 @@ pub fn how_far_can_move(doc: &CanonicalDocument, wall_id: &str) -> Option<MoveIn
         if lock.is_locked() {
             let reason = BlockReason {
                 entity_id: wall.id.clone(),
-                code: format!("locked_{:?}", lock.why).to_lowercase(),
+                code: format!("locked_{:?}", lock.why).to_ascii_lowercase(),
                 limit_m: Some(0.0),
                 message: BilingualText::new(
                     format!("הקיר {} נעול ({:?})", wall.label, lock.why),
@@ -81,7 +81,7 @@ pub fn how_far_can_move(doc: &CanonicalDocument, wall_id: &str) -> Option<MoveIn
     if !judgement.movable_by_assistant {
         let reason = BlockReason {
             entity_id: wall.id.clone(),
-            code: format!("wall_role_{:?}", judgement.role).to_lowercase(),
+            code: format!("wall_role_{:?}", judgement.role).to_ascii_lowercase(),
             limit_m: Some(0.0),
             message: BilingualText::new(
                 format!(

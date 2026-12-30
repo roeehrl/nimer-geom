@@ -8,8 +8,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::document::{
-    CanonicalDocument, DraftingGeometry, Fixture, Id, OpeningKind, Wall, WallRole,
+    CanonicalDocument, Confidence, DraftingGeometry, Fixture, Id, OpeningKind, Source, Wall,
+    WallRole,
 };
+
+fn source_str(s: Source) -> &'static str {
+    match s {
+        Source::Drawing => "drawing",
+        Source::Section => "section",
+        Source::Note => "note",
+        Source::Import => "import",
+        Source::Default => "default",
+        Source::User => "user",
+        Source::Assistant => "assistant",
+    }
+}
+
+fn confidence_str(c: Confidence) -> &'static str {
+    match c {
+        Confidence::Low => "low",
+        Confidence::Medium => "medium",
+        Confidence::High => "high",
+    }
+}
 use crate::kernel2d::Curve2;
 use crate::math::{
     d_cos, d_sin, normalize_zero, point_in_polygon, BBox3, Point2, Point3, Vec2, Vec3,
@@ -379,6 +400,7 @@ fn oriented_rect_points(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn add_oriented_box(
     fs: &mut FaceSet,
     center: Point2,
@@ -438,30 +460,45 @@ fn add_sloped_beam(fs: &mut FaceSet, p0: Point3, p1: Point3, half_w: f64, half_h
     fs.add_face_from_points(&[b0, b3, b2, b1], &[], m, tol);
 }
 
+#[inline(never)]
 fn fixture_primary_material_and_height(kind: &str) -> (&'static str, f64) {
-    match kind {
-        "bed_double" | "bed_single" | "bed" => ("mat_furn_bed", 0.98),
-        "sofa" | "armchair" => ("mat_furn_fabric", 0.82),
-        "chair" => ("mat_furn_fabric", 0.86),
-        "tv" => ("mat_tv_screen", 1.18),
-        "media_console" => ("mat_furn_wood", 0.46),
-        "coffee_table" | "coffee_table_round" => ("mat_furn_wood", 0.42),
-        "dining_table" | "desk" | "table" => ("mat_furn_wood", 0.75),
-        "rug" => ("mat_furn_rug", 0.015),
-        "wardrobe" | "cabinet" => ("mat_furn_wood", 2.15),
-        "kitchen_counter" | "laundry_counter" => ("mat_kitchen_cabinet", 0.90),
-        "kitchen_sink" => ("mat_appliance_steel", 0.91),
-        "stove" => ("mat_tv_screen", 0.92),
-        "refrigerator" => ("mat_appliance_steel", 1.82),
-        "wc" | "toilet" => ("mat_sanitary_porcelain", 0.78),
-        "bath" => ("mat_sanitary_porcelain", 0.55),
-        "basin" | "vanity_sink" | "sink" => ("mat_sanitary_porcelain", 0.88),
-        "washer" => ("mat_sanitary_porcelain", 0.85),
-        "shower" => ("mat_glass", 1.95),
-        "column" | "beam" => ("mat_wall_structural", 3.0),
-        "facade_panel" | "mullion" => ("mat_facade_dark", 1.2),
-        _ => ("mat_furn_wood", 0.75),
-    }
+    const TABLE: &[(&str, &str, u16)] = &[
+        ("bed_double", "mat_furn_bed", 980),
+        ("bed_single", "mat_furn_bed", 980),
+        ("bed", "mat_furn_bed", 980),
+        ("sofa", "mat_furn_fabric", 820),
+        ("armchair", "mat_furn_fabric", 820),
+        ("chair", "mat_furn_fabric", 860),
+        ("tv", "mat_tv_screen", 1180),
+        ("media_console", "mat_furn_wood", 460),
+        ("coffee_table", "mat_furn_wood", 420),
+        ("coffee_table_round", "mat_furn_wood", 420),
+        ("rug", "mat_furn_rug", 15),
+        ("wardrobe", "mat_furn_wood", 2150),
+        ("cabinet", "mat_furn_wood", 2150),
+        ("kitchen_counter", "mat_kitchen_cabinet", 900),
+        ("laundry_counter", "mat_kitchen_cabinet", 900),
+        ("kitchen_sink", "mat_appliance_steel", 910),
+        ("stove", "mat_tv_screen", 920),
+        ("refrigerator", "mat_appliance_steel", 1820),
+        ("wc", "mat_sanitary_porcelain", 780),
+        ("toilet", "mat_sanitary_porcelain", 780),
+        ("bath", "mat_sanitary_porcelain", 550),
+        ("basin", "mat_sanitary_porcelain", 880),
+        ("vanity_sink", "mat_sanitary_porcelain", 880),
+        ("sink", "mat_sanitary_porcelain", 880),
+        ("washer", "mat_sanitary_porcelain", 850),
+        ("shower", "mat_glass", 1950),
+        ("column", "mat_wall_structural", 3000),
+        ("beam", "mat_wall_structural", 3000),
+        ("facade_panel", "mat_facade_dark", 1200),
+        ("mullion", "mat_facade_dark", 1200),
+    ];
+    TABLE
+        .iter()
+        .find(|e| e.0 == kind)
+        .map(|e| (e.1, e.2 as f64 / 1000.0))
+        .unwrap_or(("mat_furn_wood", 0.75))
 }
 
 fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
@@ -779,54 +816,22 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 elev + h,
                 "mat_furn_wood",
             );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw + 0.03,
-                -hw + 0.03 + leg,
-                -hd + 0.03,
-                -hd + 0.03 + leg,
-                elev,
-                elev + h - 0.04,
-                "mat_furn_wood",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                hw - 0.03 - leg,
-                hw - 0.03,
-                -hd + 0.03,
-                -hd + 0.03 + leg,
-                elev,
-                elev + h - 0.04,
-                "mat_furn_wood",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw + 0.03,
-                -hw + 0.03 + leg,
-                hd - 0.03 - leg,
-                hd - 0.03,
-                elev,
-                elev + h - 0.04,
-                "mat_furn_wood",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                hw - 0.03 - leg,
-                hw - 0.03,
-                hd - 0.03 - leg,
-                hd - 0.03,
-                elev,
-                elev + h - 0.04,
-                "mat_furn_wood",
-            );
+            for (lx0, lx1) in [(-hw + 0.03, -hw + 0.03 + leg), (hw - 0.03 - leg, hw - 0.03)] {
+                for (ly0, ly1) in [(-hd + 0.03, -hd + 0.03 + leg), (hd - 0.03 - leg, hd - 0.03)] {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot,
+                        lx0,
+                        lx1,
+                        ly0,
+                        ly1,
+                        elev,
+                        elev + h - 0.04,
+                        "mat_furn_wood",
+                    );
+                }
+            }
         }
         "rug" => {
             add_oriented_box(
@@ -1047,54 +1052,25 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 elev + 0.12,
                 "mat_sanitary_porcelain",
             );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                hw,
-                -hd,
-                -hd + t,
-                elev + 0.12,
-                elev + 0.55,
-                "mat_sanitary_porcelain",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                hw,
-                hd - t,
-                hd,
-                elev + 0.12,
-                elev + 0.55,
-                "mat_sanitary_porcelain",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                -hw + t,
-                -hd + t,
-                hd - t,
-                elev + 0.12,
-                elev + 0.55,
-                "mat_sanitary_porcelain",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                hw - t,
-                hw,
-                -hd + t,
-                hd - t,
-                elev + 0.12,
-                elev + 0.55,
-                "mat_sanitary_porcelain",
-            );
+            for (lx0, lx1, ly0, ly1) in [
+                (-hw, hw, -hd, -hd + t),
+                (-hw, hw, hd - t, hd),
+                (-hw, -hw + t, -hd + t, hd - t),
+                (hw - t, hw, -hd + t, hd - t),
+            ] {
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    lx0,
+                    lx1,
+                    ly0,
+                    ly1,
+                    elev + 0.12,
+                    elev + 0.55,
+                    "mat_sanitary_porcelain",
+                );
+            }
         }
         "basin" | "vanity_sink" | "sink" => {
             add_oriented_box(
@@ -1195,20 +1171,27 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
 fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Vec<GeneratedBody> {
     let mut out = Vec::new();
 
-    // 1. Free 3D shapes
+    // 1. Free 3D shapes (solid bodies, proxy shells, imported 3D meshes)
     for shape in doc.shapes.values() {
         if let Some(sf) = storey_filter {
             if shape.storey.as_deref() != Some(sf) {
                 continue;
             }
         }
-        let b3 = shape.faces.bbox();
+        let mut faces = shape.faces.clone();
+        normalize_faceset_outward_normals(&mut faces);
+        let default_material = faces
+            .faces
+            .values()
+            .find_map(|f| f.front_material.clone())
+            .unwrap_or_else(|| "mat_default".into());
+        let b3 = faces.bbox();
         out.push(GeneratedBody {
             entity_id: shape.id.clone(),
             label: shape.label.clone(),
             kind: "free_shape".into(),
             storey_id: shape.storey.clone(),
-            default_material: "mat_default".into(),
+            default_material,
             source: "user".into(),
             locked: shape.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
             footprint: vec![
@@ -1219,7 +1202,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             ],
             base_z: b3.min[2],
             height_m: (b3.max[2] - b3.min[2]).max(0.05),
-            faces: shape.faces.clone(),
+            faces,
         });
     }
 
@@ -1261,7 +1244,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                 kind: "wall".into(),
                 storey_id: Some(wall.storey.clone()),
                 default_material: mat.into(),
-                source: format!("{:?}", wall.thickness.source).to_lowercase(),
+                source: source_str(wall.thickness.source).into(),
                 locked: wall.is_locked(),
                 footprint: fp,
                 base_z: elev + wall.base.value,
@@ -1309,42 +1292,24 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
         let (kind_str, default_mat) = match op.kind {
             OpeningKind::Door => {
                 let jamb = 0.055;
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    -hw,
-                    -hw + jamb,
-                    -half_th,
-                    half_th,
-                    z0,
-                    z0 + op_h,
-                    "mat_door_wood",
-                );
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    hw - jamb,
-                    hw,
-                    -half_th,
-                    half_th,
-                    z0,
-                    z0 + op_h,
-                    "mat_door_wood",
-                );
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    -hw,
-                    hw,
-                    -half_th,
-                    half_th,
-                    z0 + op_h - jamb,
-                    z0 + op_h,
-                    "mat_door_wood",
-                );
+                for (lx0, lx1, z_lo, z_hi) in [
+                    (-hw, -hw + jamb, z0, z0 + op_h),
+                    (hw - jamb, hw, z0, z0 + op_h),
+                    (-hw, hw, z0 + op_h - jamb, z0 + op_h),
+                ] {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot_deg,
+                        lx0,
+                        lx1,
+                        -half_th,
+                        half_th,
+                        z_lo,
+                        z_hi,
+                        "mat_door_wood",
+                    );
+                }
                 add_oriented_box(
                     &mut fs,
                     c,
@@ -1390,54 +1355,25 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                         "mat_stone",
                     );
                 }
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    -hw,
-                    -hw + fr,
-                    -fd,
-                    fd,
-                    z0,
-                    z0 + op_h,
-                    "mat_window_frame",
-                );
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    hw - fr,
-                    hw,
-                    -fd,
-                    fd,
-                    z0,
-                    z0 + op_h,
-                    "mat_window_frame",
-                );
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    -hw + fr,
-                    hw - fr,
-                    -fd,
-                    fd,
-                    z0,
-                    z0 + fr,
-                    "mat_window_frame",
-                );
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    -hw + fr,
-                    hw - fr,
-                    -fd,
-                    fd,
-                    z0 + op_h - fr,
-                    z0 + op_h,
-                    "mat_window_frame",
-                );
+                for (lx0, lx1, z_lo, z_hi) in [
+                    (-hw, -hw + fr, z0, z0 + op_h),
+                    (hw - fr, hw, z0, z0 + op_h),
+                    (-hw + fr, hw - fr, z0, z0 + fr),
+                    (-hw + fr, hw - fr, z0 + op_h - fr, z0 + op_h),
+                ] {
+                    add_oriented_box(
+                        &mut fs,
+                        c,
+                        rot_deg,
+                        lx0,
+                        lx1,
+                        -fd,
+                        fd,
+                        z_lo,
+                        z_hi,
+                        "mat_window_frame",
+                    );
+                }
                 if op.width.value >= 1.60 {
                     add_oriented_box(
                         &mut fs,
@@ -1475,7 +1411,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             kind: kind_str.into(),
             storey_id: Some(op.storey.clone()),
             default_material: default_mat.into(),
-            source: format!("{:?}", op.width.source).to_lowercase(),
+            source: source_str(op.width.source).into(),
             locked: op.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
             footprint: oriented_rect_points(c, rot_deg, -hw, hw, -half_th, half_th),
             base_z: z0,
@@ -1531,7 +1467,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                     kind: "slab".into(),
                     storey_id: Some(slab.storey.clone()),
                     default_material: mat.into(),
-                    source: format!("{:?}", slab.thickness.source).to_lowercase(),
+                    source: source_str(slab.thickness.source).into(),
                     locked: slab.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
                     footprint: outer_pts,
                     base_z: z_bot,
@@ -1810,7 +1746,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                 kind: "stair".into(),
                 storey_id: Some(stair.storey.clone()),
                 default_material: "mat_stair".into(),
-                source: format!("{:?}", stair.riser.source).to_lowercase(),
+                source: source_str(stair.riser.source).into(),
                 locked: stair.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
                 footprint: fp,
                 base_z: elev,
@@ -1837,7 +1773,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             .map(|s| s.elevation.value)
             .unwrap_or(0.0);
         let h = rl.height.value.clamp(0.6, 1.5);
-        let lbl_low = rl.label.to_lowercase();
+        let lbl_low = rl.label.to_ascii_lowercase();
         let is_glass =
             lbl_low.contains("glass") || lbl_low.contains("זכוכית") || lbl_low.contains("glaz");
         let mut fs = FaceSet::new();
@@ -1974,7 +1910,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             kind: "railing".into(),
             storey_id: Some(rl.storey.clone()),
             default_material: "mat_railing".into(),
-            source: format!("{:?}", rl.height.source).to_lowercase(),
+            source: source_str(rl.height.source).into(),
             locked: rl.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
             footprint: rl.points.clone(),
             base_z: elev,
@@ -2239,171 +2175,323 @@ pub fn z_up_normal_to_gltf_y_up(n: Vec3) -> [f32; 3] {
     ]
 }
 
-/// Exports the 3D scene (all storeys, or a single optional `storey_filter`)
-/// as a standards-compliant binary **glTF 2.0 (`.glb`)** byte buffer.
-pub fn export_glb(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Vec<u8> {
-    let bodies = collect_3d_bodies(doc, storey_filter);
-
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-
-    for body in &bodies {
-        for (&fid, face) in &body.faces.faces {
-            let n_yup = z_up_normal_to_gltf_y_up(face.plane.normal);
-            for tri in body.faces.triangulate_face(fid) {
-                // Note: (x, y, z) -> (x, z, -y) has determinant +1 (pure -90 deg rotation around +X),
-                // so CCW triangle winding `[0, 1, 2]` stays right-handed CCW in glTF!
-                for &vid in &tri {
-                    let p = body.faces.vertices[&vid];
-                    let base = positions.len() as u32;
-                    positions.push(z_up_to_gltf_y_up(p));
-                    normals.push(n_yup);
-                    uvs.push(face.uv_projection.project_uv(p));
-                    indices.push(base);
+/// Ensures every face normal in `fs` is finite and unit length, and flips all
+/// faces outward when a closed manifold shell has negative signed volume.
+fn normalize_faceset_outward_normals(fs: &mut FaceSet) {
+    let verts = &fs.vertices;
+    for face in fs.faces.values_mut() {
+        let loop_pts: Vec<Point3> = face
+            .outer_loop
+            .iter()
+            .filter_map(|vid| verts.get(vid).copied())
+            .collect();
+        let len_sq = face.plane.normal.length_sq();
+        if !len_sq.is_finite() || len_sq < 1.0e-12 {
+            face.plane =
+                crate::math::Plane3::from_polygon(&loop_pts).unwrap_or(crate::math::Plane3 {
+                    normal: Vec3::new(0.0, 0.0, 1.0),
+                    d: 0.0,
+                });
+        } else if (len_sq - 1.0).abs() > 1.0e-3 {
+            if let Some(unit_n) = face.plane.normal.normalized() {
+                face.plane.normal = unit_n;
+                if let Some(&p0) = loop_pts.first() {
+                    face.plane.d =
+                        normalize_zero(-(unit_n.x * p0.x + unit_n.y * p0.y + unit_n.z * p0.z));
                 }
             }
         }
     }
 
-    // Ensure valid non-empty glTF buffer even on an empty document
-    let has_geometry = !positions.is_empty();
+    if fs.is_closed_manifold() {
+        let mut signed_vol6 = 0.0;
+        for &fid in fs.faces.keys() {
+            for tri in fs.triangulate_face(fid) {
+                if let (Some(&p0), Some(&p1), Some(&p2)) = (
+                    fs.vertices.get(&tri[0]),
+                    fs.vertices.get(&tri[1]),
+                    fs.vertices.get(&tri[2]),
+                ) {
+                    let v0 = Vec3::new(p0.x, p0.y, p0.z);
+                    let v1 = Vec3::new(p1.x, p1.y, p1.z);
+                    let v2 = Vec3::new(p2.x, p2.y, p2.z);
+                    signed_vol6 += v0.dot(v1.cross(v2));
+                }
+            }
+        }
+        if signed_vol6 < -1.0e-6 {
+            for face in fs.faces.values_mut() {
+                face.plane.normal = Vec3::new(
+                    normalize_zero(-face.plane.normal.x),
+                    normalize_zero(-face.plane.normal.y),
+                    normalize_zero(-face.plane.normal.z),
+                );
+                face.plane.d = normalize_zero(-face.plane.d);
+                face.outer_loop.reverse();
+                for h in &mut face.holes {
+                    h.reverse();
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[inline(never)]
+fn push_f32s(out: &mut Vec<u8>, src: &[f32]) -> (usize, usize) {
+    let off = out.len();
+    out.reserve(src.len() * 4);
+    for &c in src {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    (off, out.len() - off)
+}
+
+#[inline(never)]
+fn glb_material_props(mat_id: &str) -> ([f32; 4], f32, f32, bool) {
+    // Compact `(id, rgb, metal%, rough%, alpha%)` lookup table for small WASM output.
+    const TABLE: &[(&str, u32, u8, u8, u8)] = &[
+        ("mat_concrete_mamad", 0x9ea3ab, 0, 90, 100),
+        ("mat_wall_structural", 0xccc9c2, 0, 88, 100),
+        ("mat_wall_partition", 0xedebe3, 0, 86, 100),
+        ("mat_slab", 0xc7c4bd, 0, 88, 100),
+        ("mat_stair", 0xc7c4bd, 0, 88, 100),
+        ("mat_roof", 0x948f8a, 0, 90, 100),
+        ("mat_glass", 0x9ec7e0, 10, 10, 35),
+        ("mat_door_wood", 0x946945, 0, 72, 100),
+        ("mat_furn_wood", 0x946945, 0, 72, 100),
+        ("mat_window_frame", 0x3d424a, 65, 38, 100),
+        ("mat_facade_dark", 0x3d424a, 65, 38, 100),
+        ("mat_railing", 0x3d424a, 65, 38, 100),
+        ("mat_appliance_steel", 0xb8bdc2, 80, 30, 100),
+        ("mat_sanitary_porcelain", 0xf5f5f2, 0, 28, 100),
+        ("mat_furn_pillow", 0xf5f5f2, 0, 28, 100),
+        ("mat_furn_bed", 0xf5f5f2, 0, 28, 100),
+        ("mat_kitchen_cabinet", 0xd6ccbd, 0, 60, 100),
+        ("mat_kitchen_counter", 0xbdb8ad, 0, 55, 100),
+        ("mat_stone", 0xbdb8ad, 0, 55, 100),
+        ("mat_balcony_tile", 0xbdb8ad, 0, 55, 100),
+        ("mat_landscape_green", 0x5c8a4f, 0, 95, 100),
+        ("mat_furn_fabric", 0x8f949e, 0, 92, 100),
+        ("mat_furn_rug", 0xad9e8c, 0, 96, 100),
+        ("mat_tv_screen", 0x14171c, 20, 22, 100),
+    ];
+    let (rgb, m, r, a) = TABLE
+        .iter()
+        .find(|e| e.0 == mat_id)
+        .map(|e| (e.1, e.2, e.3, e.4))
+        .unwrap_or((0xebe8e0, 0, 85, 100));
+    let c = [
+        ((rgb >> 16) & 0xff) as f32 / 255.0,
+        ((rgb >> 8) & 0xff) as f32 / 255.0,
+        (rgb & 0xff) as f32 / 255.0,
+        a as f32 / 100.0,
+    ];
+    (c, m as f32 / 100.0, r as f32 / 100.0, a < 100)
+}
+
+/// Exports the 3D scene (all storeys, or a single optional `storey_filter`)
+/// as a standards-compliant binary **glTF 2.0 (`.glb`)** byte buffer,
+/// preserving per-face architectural materials and outward normals.
+#[inline(never)]
+pub fn export_glb(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Vec<u8> {
+    #[derive(Default)]
+    struct MatBucket {
+        positions: Vec<f32>,
+        normals: Vec<f32>,
+        uvs: Vec<f32>,
+        indices: Vec<u32>,
+    }
+
+    let bodies = collect_3d_bodies(doc, storey_filter);
+    // Use a sorted Vec instead of BTreeMap to avoid extra generic monomorphization in WASM.
+    let mut buckets: Vec<(String, MatBucket)> = Vec::new();
+
+    for body in &bodies {
+        for (&fid, face) in &body.faces.faces {
+            let mat_name = face
+                .front_material
+                .as_deref()
+                .unwrap_or(&body.default_material);
+            let n_yup = z_up_normal_to_gltf_y_up(face.plane.normal);
+            let mut b_idx = 0;
+            let mut found = false;
+            while b_idx < buckets.len() {
+                match buckets[b_idx].0.as_str().cmp(mat_name) {
+                    core::cmp::Ordering::Equal => {
+                        found = true;
+                        break;
+                    }
+                    core::cmp::Ordering::Greater => break,
+                    core::cmp::Ordering::Less => b_idx += 1,
+                }
+            }
+            if !found {
+                buckets.insert(b_idx, (mat_name.to_string(), MatBucket::default()));
+            }
+            let bucket = &mut buckets[b_idx].1;
+            for tri in body.faces.triangulate_face(fid) {
+                let (Some(&p0), Some(&p1), Some(&p2)) = (
+                    body.faces.vertices.get(&tri[0]),
+                    body.faces.vertices.get(&tri[1]),
+                    body.faces.vertices.get(&tri[2]),
+                ) else {
+                    continue;
+                };
+                // Note: (x, y, z) -> (x, z, -y) has determinant +1 (pure -90 deg rotation around +X),
+                // so CCW triangle winding `[0, 1, 2]` stays right-handed CCW in glTF!
+                let tri_n = (p1 - p0).cross(p2 - p0);
+                let ordered = if tri_n.dot(face.plane.normal) < 0.0 {
+                    [p0, p2, p1]
+                } else {
+                    [p0, p1, p2]
+                };
+                for p in ordered {
+                    let base = (bucket.positions.len() / 3) as u32;
+                    bucket.positions.extend_from_slice(&z_up_to_gltf_y_up(p));
+                    bucket.normals.extend_from_slice(&n_yup);
+                    bucket
+                        .uvs
+                        .extend_from_slice(&face.uv_projection.project_uv(p));
+                    bucket.indices.push(base);
+                }
+            }
+        }
+    }
+
+    buckets.retain(|(_, b)| !b.positions.is_empty());
+    let has_geometry = !buckets.is_empty();
     let mut bin_data: Vec<u8> = Vec::new();
+    let mut mats_s = String::new();
+    let mut prims_s = String::new();
+    let mut bvs_s = String::new();
+    let mut accs_s = String::new();
 
-    let mut min_pos = [f32::INFINITY; 3];
-    let mut max_pos = [f32::NEG_INFINITY; 3];
-    for p in &positions {
-        for k in 0..3 {
-            min_pos[k] = min_pos[k].min(p[k]);
-            max_pos[k] = max_pos[k].max(p[k]);
+    for (mat_idx, (mat_name, b)) in buckets.iter().enumerate() {
+        use core::fmt::Write;
+        let sep = if mat_idx > 0 { "," } else { "" };
+        let mut min_pos = [f32::INFINITY; 3];
+        let mut max_pos = [f32::NEG_INFINITY; 3];
+        for p in b.positions.chunks_exact(3) {
+            for k in 0..3 {
+                min_pos[k] = min_pos[k].min(p[k]);
+                max_pos[k] = max_pos[k].max(p[k]);
+            }
         }
-    }
-    if !has_geometry {
-        min_pos = [0.0, 0.0, 0.0];
-        max_pos = [0.0, 0.0, 0.0];
-    }
+        let v_count = b.positions.len() / 3;
 
-    // Pack POSITIONS, NORMALS, TEXCOORD_0, INDICES into 4-byte-aligned binary chunk
-    let pos_offset = bin_data.len();
-    for p in &positions {
-        for &c in p {
-            bin_data.extend_from_slice(&c.to_le_bytes());
+        let (pos_offset, pos_len) = push_f32s(&mut bin_data, &b.positions);
+        let (norm_offset, norm_len) = push_f32s(&mut bin_data, &b.normals);
+        let (uv_offset, uv_len) = push_f32s(&mut bin_data, &b.uvs);
+
+        let idx_offset = bin_data.len();
+        for &idx in &b.indices {
+            bin_data.extend_from_slice(&idx.to_le_bytes());
         }
-    }
-    let pos_len = bin_data.len() - pos_offset;
+        let idx_len = bin_data.len() - idx_offset;
 
-    let norm_offset = bin_data.len();
-    for n in &normals {
-        for &c in n {
-            bin_data.extend_from_slice(&c.to_le_bytes());
-        }
-    }
-    let norm_len = bin_data.len() - norm_offset;
+        let bv_base = mat_idx * 4;
+        let _ = write!(
+            bvs_s,
+            "{sep}{{\"buffer\":0,\"byteOffset\":{pos_offset},\"byteLength\":{pos_len},\"target\":34962}},\
+             {{\"buffer\":0,\"byteOffset\":{norm_offset},\"byteLength\":{norm_len},\"target\":34962}},\
+             {{\"buffer\":0,\"byteOffset\":{uv_offset},\"byteLength\":{uv_len},\"target\":34962}},\
+             {{\"buffer\":0,\"byteOffset\":{idx_offset},\"byteLength\":{idx_len},\"target\":34963}}"
+        );
+        let _ = write!(
+            accs_s,
+            "{sep}{{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{},{},{}]}},\
+             {{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},\
+             {{\"bufferView\":{},\"componentType\":5126,\"count\":{},\"type\":\"VEC2\"}},\
+             {{\"bufferView\":{},\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+            bv_base,
+            v_count,
+            min_pos[0],
+            min_pos[1],
+            min_pos[2],
+            max_pos[0],
+            max_pos[1],
+            max_pos[2],
+            bv_base + 1,
+            v_count,
+            bv_base + 2,
+            v_count,
+            bv_base + 3,
+            b.indices.len()
+        );
 
-    let uv_offset = bin_data.len();
-    for uv in &uvs {
-        for &c in uv {
-            bin_data.extend_from_slice(&c.to_le_bytes());
-        }
+        let (bc, metallic, roughness, blend) = glb_material_props(mat_name);
+        let esc_mat = {
+            let mut s = String::new();
+            push_json_str(&mut s, mat_name);
+            s
+        };
+        let alpha_mode = if blend {
+            ",\"alphaMode\":\"BLEND\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            mats_s,
+            "{sep}{{\"name\":{esc_mat},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}],\"metallicFactor\":{metallic},\"roughnessFactor\":{roughness}}},\"doubleSided\":true{alpha_mode}}}",
+            bc[0], bc[1], bc[2], bc[3]
+        );
+        let _ = write!(
+            prims_s,
+            "{sep}{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},\"indices\":{},\"material\":{mat_idx},\"mode\":4}}",
+            bv_base,
+            bv_base + 1,
+            bv_base + 2,
+            bv_base + 3
+        );
     }
-    let uv_len = bin_data.len() - uv_offset;
-
-    let idx_offset = bin_data.len();
-    for &idx in &indices {
-        bin_data.extend_from_slice(&idx.to_le_bytes());
-    }
-    let idx_len = bin_data.len() - idx_offset;
 
     while bin_data.len() % 4 != 0 {
         bin_data.push(0);
     }
 
-    let gltf_json = if has_geometry {
-        json!({
-            "asset": {
-                "version": "2.0",
-                "generator": format!("nimer-geom {}", doc.engine_version),
-                "extras": {
-                    "coordinate_system": "Y_UP_FROM_NIMER_Z_UP",
-                    "document_hash": doc.version_hash(),
-                    "storey_filter": storey_filter,
-                }
-            },
-            "scene": 0,
-            "scenes": [{ "nodes": [0] }],
-            "nodes": [{ "name": storey_filter.unwrap_or("Building"), "mesh": 0 }],
-            "materials": [{
-                "name": "NimerArchitectural",
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": [0.92, 0.91, 0.88, 1.0],
-                    "metallicFactor": 0.0,
-                    "roughnessFactor": 0.85
-                },
-                "doubleSided": true
-            }],
-            "meshes": [{
-                "name": "StoreyGeometry",
-                "primitives": [{
-                    "attributes": {
-                        "POSITION": 0,
-                        "NORMAL": 1,
-                        "TEXCOORD_0": 2
-                    },
-                    "indices": 3,
-                    "material": 0,
-                    "mode": 4
-                }]
-            }],
-            "buffers": [{ "byteLength": bin_data.len() }],
-            "bufferViews": [
-                { "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len, "target": 34962 },
-                { "buffer": 0, "byteOffset": norm_offset, "byteLength": norm_len, "target": 34962 },
-                { "buffer": 0, "byteOffset": uv_offset, "byteLength": uv_len, "target": 34962 },
-                { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len, "target": 34963 }
-            ],
-            "accessors": [
-                {
-                    "bufferView": 0,
-                    "componentType": 5126,
-                    "count": positions.len(),
-                    "type": "VEC3",
-                    "min": min_pos,
-                    "max": max_pos
-                },
-                {
-                    "bufferView": 1,
-                    "componentType": 5126,
-                    "count": normals.len(),
-                    "type": "VEC3"
-                },
-                {
-                    "bufferView": 2,
-                    "componentType": 5126,
-                    "count": uvs.len(),
-                    "type": "VEC2"
-                },
-                {
-                    "bufferView": 3,
-                    "componentType": 5125,
-                    "count": indices.len(),
-                    "type": "SCALAR"
-                }
-            ]
-        })
-    } else {
-        json!({
-            "asset": {
-                "version": "2.0",
-                "generator": format!("nimer-geom {}", doc.engine_version)
-            },
-            "scene": 0,
-            "scenes": [{ "nodes": [] }],
-            "nodes": []
-        })
-    };
-
-    let mut json_bytes = serde_json::to_vec(&gltf_json).unwrap_or_default();
+    let mut json_str = String::new();
+    {
+        use core::fmt::Write;
+        let gen_v = &doc.engine_version;
+        if has_geometry {
+            let hash = doc.version_hash();
+            let mut sf = String::new();
+            match storey_filter {
+                Some(s) => push_json_str(&mut sf, s),
+                None => sf.push_str("null"),
+            }
+            let mut node_name = String::new();
+            push_json_str(&mut node_name, storey_filter.unwrap_or("Building"));
+            let _ = write!(
+                json_str,
+                "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"nimer-geom {gen_v}\",\"extras\":{{\"coordinate_system\":\"Y_UP_FROM_NIMER_Z_UP\",\"document_hash\":\"{hash}\",\"storey_filter\":{sf}}}}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"name\":{node_name},\"mesh\":0}}],\"materials\":[{mats_s}],\"meshes\":[{{\"name\":\"StoreyGeometry\",\"primitives\":[{prims_s}]}}],\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{bvs_s}],\"accessors\":[{accs_s}]}}",
+                bin_data.len()
+            );
+        } else {
+            let _ = write!(
+                json_str,
+                "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"nimer-geom {gen_v}\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[]}}],\"nodes\":[]}}"
+            );
+        }
+    }
+    let mut json_bytes = json_str.into_bytes();
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
     }
@@ -2553,13 +2641,13 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
                     "level_m": st.elevation.value,
                     "level_text": format!("{:+.2}", st.elevation.value),
                     "bbox": storey_bbox_2d(doc, &st.id),
-                    "source": format!("{:?}", st.elevation.source).to_lowercase(),
+                    "source": source_str(st.elevation.source),
                     "storey_height_m": storey_h,
                     "file": "",
                     "height": {
                         "value": st.floor_to_floor.value,
-                        "source": format!("{:?}", st.floor_to_floor.source).to_lowercase(),
-                        "confidence": format!("{:?}", st.floor_to_floor.confidence).to_lowercase(),
+                        "source": source_str(st.floor_to_floor.source),
+                        "confidence": confidence_str(st.floor_to_floor.confidence),
                         "confirmed": st.heights_confirmed
                     },
                     "missing_xrefs": [],
@@ -2594,11 +2682,11 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
                 "area_m2": sp.area_m2,
                 "width_m": sp.min_width_m,
                 "height_m": height_m,
-                "height_source": if height_m.is_some() { Some(format!("{:?}", sp.ceiling.source).to_lowercase()) } else { None },
+                "height_source": if height_m.is_some() { Some(source_str(sp.ceiling.source)) } else { None },
                 "outline": sp.polygon.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
                 "stated_area_m2": sp.stated_area.as_ref().map(|v| v.value),
-                "source": format!("{:?}", sp.use_kind.source).to_lowercase(),
-                "confidence": format!("{:?}", sp.use_kind.confidence).to_lowercase(),
+                "source": source_str(sp.use_kind.source),
+                "confidence": confidence_str(sp.use_kind.confidence),
                 "use": null,
                 "mech_vent": sp.mech_vent,
                 "label_at": null,
@@ -2701,7 +2789,7 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
                 "tag": op.label,
                 "block": "",
                 "blast": op.blast,
-                "source": format!("{:?}", op.width.source).to_lowercase()
+                "source": source_str(op.width.source)
             })
         })
         .collect();
@@ -2737,11 +2825,11 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
                 "width_m": st.width.value,
                 "flights": [],
                 "rise_total_m": normalize_zero((risers as f64) * st.riser.value),
-                "source": format!("{:?}", st.riser.source).to_lowercase(),
+                "source": source_str(st.riser.source),
                 "tread_drawn_m": st.tread.value,
                 "railing_id": null,
                 "railings": [],
-                "confidence": format!("{:?}", st.riser.confidence).to_lowercase()
+                "confidence": confidence_str(st.riser.confidence)
             })
         })
         .collect();
