@@ -1040,139 +1040,142 @@ fn classify_fixture_block(
     None
 }
 
+#[inline(never)]
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
 pub fn classify_room_name_and_fixtures(
     name: &str,
     fixtures: &[String],
 ) -> (String, Option<String>) {
+    const NOTE_TOKENS: &[&str] = &["לפחות", "ס\"מ נטו", "ס״מ נטו", "משטח אזהרה", "%%"];
+    const CORRIDOR_TOKENS: &[&str] = &[
+        "פרוזדור",
+        "מסדרון",
+        "מבואה",
+        "מבואת",
+        "corridor",
+        "hall",
+        "foyer",
+    ];
+    const SHELTER_TOKENS: &[&str] = &[
+        "ממ\"ד", "ממ״ד", "ממד", "ממ\"מ", "ממ״מ", "ממ\"ק", "ממ״ק", "מקלט", "mamad", "shelter",
+    ];
+    const SHAFT_TOKENS: &[&str] = &["פיר", "מעלית", "מעליות", "shaft", "lift", "elevator"];
+    const STAIR_TOKENS: &[&str] = &["מדרגות", "stair"];
+    const WC_TOKENS: &[&str] = &[
+        "שירותים",
+        "שרותים",
+        "שירותי",
+        "שרותי",
+        "בית שימוש",
+        "ש. אורחים",
+        "ש' אורחים",
+        "ש.אורחים",
+        "ש.א.",
+        "toilet",
+    ];
+    const SHOWER_TOKENS: &[&str] = &["מקלחת", "shower"];
+    const BATH_TOKENS: &[&str] = &["אמבט", "רחצה", "bath"];
+    const KITCHEN_TOKENS: &[&str] = &["מטבח", "kitchen"];
+    const BALCONY_TOKENS: &[&str] = &["מרפסת", "balcony"];
+    const STORAGE_TOKENS: &[&str] = &[
+        "מחסן",
+        "אשכול מחסנים",
+        "ארונות",
+        "מזווה",
+        "בוידעם",
+        "אחסון",
+        "איחסון",
+        "אחסנה",
+        "storage",
+        "pantry",
+    ];
+    const SERVICE_TOKENS: &[&str] = &[
+        "מגופים",
+        "מכונות",
+        "תקשורת",
+        "משאבות",
+        "חשמל",
+        "אשפה",
+        "מיחזור",
+        "ספרינקלרים",
+        "מתזים",
+        "מז\"ח",
+        "מז״ח",
+        "מפוחים",
+        "חלל טכני",
+        "חדר טכני",
+        "ח.טכני",
+        "ח. טכני",
+        "מ.א.",
+        "technical",
+        "בור חלחול",
+        "חלחול",
+        "בור ספיגה",
+        "בור שומן",
+        "שצ\"פ",
+        "שצ״פ",
+        "שצפ",
+        "שפ\"פ",
+        "שפ״פ",
+        "גינה",
+        "חצר",
+        "רחבה",
+        "מסתור",
+        "מיסתור",
+    ];
+    const HABITABLE_TOKENS: &[&str] = &[
+        "שינה",
+        "סלון",
+        "מגורים",
+        "ילדים",
+        "הורים",
+        "אורחים",
+        "bedroom",
+        "living",
+    ];
+
     let low = name.trim().to_lowercase();
     // Reject callout, dimension, and DXF formatting notes so they never become room kinds.
-    if low.contains("לפחות")
-        || low.contains("ס\"מ נטו")
-        || low.contains("ס״מ נטו")
-        || low.contains("משטח אזהרה")
-        || low.contains("%%")
-    {
+    if contains_any(&low, NOTE_TOKENS) {
         return ("unknown".into(), None);
     }
 
-    let is_corridor_or_foyer = low.contains("פרוזדור")
-        || low.contains("מסדרון")
-        || low.contains("מבואה")
-        || low.contains("מבואת")
-        || low.contains("corridor")
-        || low.contains("hall")
-        || low.contains("foyer");
-
-    let is_shelter = !is_corridor_or_foyer
-        && (low.contains("ממ\"ד")
-            || low.contains("ממ״ד")
-            || low.contains("ממד")
-            || low.contains("ממ\"מ")
-            || low.contains("ממ״מ")
-            || low.contains("ממ\"ק")
-            || low.contains("ממ״ק")
-            || low.contains("מקלט")
-            || low.contains("mamad")
-            || low.contains("shelter"));
-
-    let is_wc = low.contains("שירותים")
-        || low.contains("שרותים")
-        || low.contains("שירותי")
-        || low.contains("שרותי")
-        || low.contains("בית שימוש")
-        || low.contains("ש. אורחים")
-        || low.contains("ש' אורחים")
-        || low.contains("ש.אורחים")
-        || low.contains("ש.א.")
-        || low.contains("toilet")
-        || low.split(|c: char| !c.is_ascii_alphanumeric())
+    let is_corridor = contains_any(&low, CORRIDOR_TOKENS);
+    let is_wc = contains_any(&low, WC_TOKENS)
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|tok| tok == "wc");
-
-    let is_storage = low.contains("מחסן")
-        || low.contains("אשכול מחסנים")
-        || low.contains("ארונות")
-        || low.contains("מזווה")
-        || low.contains("בוידעם")
-        || low.contains("אחסון")
-        || low.contains("איחסון")
-        || low.contains("אחסנה")
-        || low.contains("storage")
-        || low.contains("pantry");
-
-    let is_technical = low.contains("מגופים")
-        || low.contains("מכונות")
-        || low.contains("תקשורת")
-        || low.contains("משאבות")
-        || low.contains("חשמל")
-        || low.contains("אשפה")
-        || low.contains("מיחזור")
-        || low.contains("ספרינקלרים")
-        || low.contains("מתזים")
-        || low.contains("מז\"ח")
-        || low.contains("מז״ח")
-        || low.contains("מפוחים")
-        || low.contains("חלל טכני")
-        || low.contains("חדר טכני")
-        || low.contains("ח.טכני")
-        || low.contains("ח. טכני")
-        || low.contains("מ.א.")
-        || low.contains("technical");
-
-    let is_outdoor = low.contains("בור חלחול")
-        || low.contains("חלחול")
-        || low.contains("בור ספיגה")
-        || low.contains("בור שומן")
-        || low.contains("שצ\"פ")
-        || low.contains("שצ״פ")
-        || low.contains("שצפ")
-        || low.contains("שפ\"פ")
-        || low.contains("שפ״פ")
-        || low.contains("גינה")
-        || low.contains("חצר")
-        || low.contains("רחבה")
-        || low.contains("מסתור")
-        || low.contains("מיסתור")
-        || low.split(|c: char| !c.is_alphanumeric())
-            .any(|tok| matches!(tok, "גג" | "לגג" | "בגג" | "הגג"));
+    let is_roof = low
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| matches!(tok, "גג" | "לגג" | "בגג" | "הגג"));
 
     // Functional room nouns always take precedence over person qualifiers (הורים/ילדים/אורחים).
-    let kind = if is_shelter {
+    let kind = if !is_corridor && contains_any(&low, SHELTER_TOKENS) {
         "shelter"
-    } else if low.contains("פיר")
-        || low.contains("מעלית")
-        || low.contains("מעליות")
-        || low.contains("shaft")
-        || low.contains("lift")
-        || low.contains("elevator")
-    {
+    } else if contains_any(&low, SHAFT_TOKENS) {
         "shaft"
-    } else if low.contains("מדרגות") || low.contains("stair") {
+    } else if contains_any(&low, STAIR_TOKENS) {
         "stair"
     } else if is_wc {
         "toilet"
-    } else if low.contains("מקלחת") || low.contains("shower") {
+    } else if contains_any(&low, SHOWER_TOKENS) {
         "shower"
-    } else if low.contains("אמבט") || low.contains("רחצה") || low.contains("bath") {
+    } else if contains_any(&low, BATH_TOKENS) {
         "bathroom"
-    } else if low.contains("מטבח") || low.contains("kitchen") {
+    } else if contains_any(&low, KITCHEN_TOKENS) {
         "kitchen"
-    } else if is_corridor_or_foyer {
+    } else if is_corridor {
         "corridor"
-    } else if low.contains("מרפסת") || low.contains("balcony") {
+    } else if contains_any(&low, BALCONY_TOKENS) {
         "balcony"
-    } else if is_storage {
+    } else if contains_any(&low, STORAGE_TOKENS) {
         "storage"
-    } else if is_technical || is_outdoor {
+    } else if contains_any(&low, SERVICE_TOKENS) || is_roof {
         "service"
-    } else if low.contains("שינה")
-        || low.contains("סלון")
-        || low.contains("מגורים")
-        || low.contains("ילדים")
-        || low.contains("הורים")
-        || low.contains("אורחים")
-        || low.contains("bedroom")
-        || low.contains("living")
-    {
+    } else if contains_any(&low, HABITABLE_TOKENS) {
         "habitable"
     } else if fixtures.iter().any(|f| f == "shower" || f == "bath") {
         "bathroom"
@@ -1878,7 +1881,8 @@ mod tests {
         );
 
         // Storage.
-        for label in ["מזווה", "אשכול מחסנים", "בוידעם", "אחסון", "איחסון"] {
+        for label in ["מזווה", "אשכול מחסנים", "בוידעם", "אחסון", "איחסון"]
+        {
             assert_eq!(
                 classify_room_name_and_fixtures(label, &[]),
                 ("storage".into(), None),
