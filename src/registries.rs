@@ -1159,6 +1159,18 @@ impl EngineRegistries {
 // Built-in Command Implementations
 // ===========================================================================
 
+#[inline(never)]
+fn req_schema(pipe_fields: &str) -> Value {
+    let mut map = serde_json::Map::new();
+    let arr: Vec<Value> = pipe_fields
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .map(|s| Value::String(s.into()))
+        .collect();
+    map.insert("required".into(), Value::Array(arr));
+    Value::Object(map)
+}
+
 fn req_str<'a>(v: &'a Value, key: &str) -> Result<&'a str, CommandError> {
     v.get(key)
         .and_then(Value::as_str)
@@ -1385,7 +1397,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "הזזת קודקוד חדר",
         "Move Room Vertex",
-        json!({"required": ["room", "index", "to"]}),
+        req_schema("room|index|to"),
         |doc, p, _| {
             let mut d = doc.clone();
             let sid = find_space_id(&d, req_str(p, "room")?)?;
@@ -1424,7 +1436,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "קביעת מצולע חדר",
         "Set Room Polygon",
-        json!({"required": ["room", "polygon"]}),
+        req_schema("room|polygon"),
         |doc, p, _| {
             let mut d = doc.clone();
             let sid = find_space_id(&d, req_str(p, "room")?)?;
@@ -1456,7 +1468,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "עדכון מאפייני חדר",
         "Update Room Properties",
-        json!({"required": ["room"]}),
+        req_schema("room"),
         |doc, p, _| {
             let mut d = doc.clone();
             let sid = find_space_id(&d, req_str(p, "room")?)?;
@@ -1496,7 +1508,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "הוספת חדר",
         "Add Room",
-        json!({"required": ["polygon"]}),
+        req_schema("polygon"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -1559,7 +1571,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "מחיקת חדר",
         "Remove Room",
-        json!({"required": ["room"]}),
+        req_schema("room"),
         |doc, p, _| {
             let mut d = doc.clone();
             let sid = find_space_id(&d, req_str(p, "room")?)?;
@@ -1589,7 +1601,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "עדכון פתח",
         "Update Opening",
-        json!({"required": ["opening"]}),
+        req_schema("opening"),
         |doc, p, _| {
             let mut d = doc.clone();
             let oid = find_opening_id(&d, req_str(p, "opening")?)?;
@@ -1641,7 +1653,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "הוספת פתח",
         "Add Opening",
-        json!({"required": ["kind", "width_m", "at"]}),
+        req_schema("kind|width_m|at"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -1735,7 +1747,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "מחיקת פתח",
         "Remove Opening",
-        json!({"required": ["opening"]}),
+        req_schema("opening"),
         |doc, p, _| {
             let mut d = doc.clone();
             let oid = find_opening_id(&d, req_str(p, "opening")?)?;
@@ -1757,7 +1769,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "עדכון מדרגות",
         "Update Stair",
-        json!({"required": ["stair"]}),
+        req_schema("stair"),
         |doc, p, _| {
             let mut d = doc.clone();
             let key = req_str(p, "stair")?;
@@ -1800,7 +1812,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "עדכון מעקה",
         "Update Railing",
-        json!({"required": ["railing"]}),
+        req_schema("railing"),
         |doc, p, _| {
             let mut d = doc.clone();
             let key = req_str(p, "railing")?;
@@ -1837,7 +1849,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "הוספת מעקה",
         "Add Railing",
-        json!({"required": ["points"]}),
+        req_schema("points"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -1906,7 +1918,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "מחיקת מעקה",
         "Remove Railing",
-        json!({"required": ["railing"]}),
+        req_schema("railing"),
         |doc, p, _| {
             let mut d = doc.clone();
             let key = req_str(p, "railing")?;
@@ -1936,7 +1948,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "עדכון והזזת קיר (עם השלכות טופולוגיות)",
         "Set Wall (with Topological Consequences)",
-        json!({"required": ["wall"]}),
+        req_schema("wall"),
         |doc, p, _| {
             let mut d = doc.clone();
             let wid = find_wall_id(&d, req_str(p, "wall")?)?;
@@ -1979,7 +1991,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "הוספת קיר",
         "Add Wall",
-        json!({"required": ["a", "b"]}),
+        req_schema("a|b"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -2037,7 +2049,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "מחיקת קיר",
         "Remove Wall",
-        json!({"required": ["wall"]}),
+        req_schema("wall"),
         |doc, p, _| {
             let mut d = doc.clone();
             let wid = find_wall_id(&d, req_str(p, "wall")?)?;
@@ -2073,7 +2085,7 @@ fn register_legacy_whatif_commands(reg: &mut CommandRegistry) {
         "legacy_whatif",
         "עדכון מידה",
         "Update Dimension Text",
-        json!({"required": ["dimension", "written"]}),
+        req_schema("dimension|written"),
         |doc, p, _| {
             let mut d = doc.clone();
             let dim_id = req_str(p, "dimension")?;
@@ -2152,7 +2164,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט קו",
         "Draw Line",
-        json!({"required": ["start", "end"]}),
+        req_schema("start|end"),
         |doc, p, ctx| {
             let l = Line2::new(req_pt2(p, "start")?, req_pt2(p, "end")?);
             Ok(insert_drafting(
@@ -2174,7 +2186,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט פולילקו (כולל קשתות bulge)",
         "Draw Polyline (with exact arc bulges)",
-        json!({"required": ["vertices"]}),
+        req_schema("vertices"),
         |doc, p, ctx| {
             let arr = p
                 .get("vertices")
@@ -2229,7 +2241,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט קשת",
         "Draw Arc",
-        json!({"required": ["center", "radius", "start_angle", "end_angle"]}),
+        req_schema("center|radius|start_angle|end_angle"),
         |doc, p, ctx| {
             let arc = Arc2::new(
                 req_pt2(p, "center")?,
@@ -2257,7 +2269,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט מעגל",
         "Draw Circle",
-        json!({"required": ["center", "radius"]}),
+        req_schema("center|radius"),
         |doc, p, ctx| {
             let c = Circle2::new(req_pt2(p, "center")?, req_f64(p, "radius")?);
             Ok(insert_drafting(
@@ -2279,7 +2291,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט מלבן",
         "Draw Rectangle",
-        json!({"required": ["min", "max"]}),
+        req_schema("min|max"),
         |doc, p, ctx| {
             let a = req_pt2(p, "min")?;
             let b = req_pt2(p, "max")?;
@@ -2308,7 +2320,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט מצולע משוכלל",
         "Draw Regular Polygon",
-        json!({"required": ["center", "radius", "sides"]}),
+        req_schema("center|radius|sides"),
         |doc, p, ctx| {
             let center = req_pt2(p, "center")?;
             let r = req_f64(p, "radius")?;
@@ -2342,7 +2354,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט אליפסה",
         "Draw Ellipse",
-        json!({"required": ["center", "rx", "ry"]}),
+        req_schema("center|rx|ry"),
         |doc, p, ctx| {
             let e = Ellipse2 {
                 center: req_pt2(p, "center")?,
@@ -2371,7 +2383,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "שרטוט עקום ספליין NURBS",
         "Draw NURBS Spline",
-        json!({"required": ["control_points"]}),
+        req_schema("control_points"),
         |doc, p, ctx| {
             let pts = req_poly2(p, "control_points")?;
             let deg = p
@@ -2399,7 +2411,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "כתיבת טקסט עשיר",
         "Create Rich MText",
-        json!({"required": ["position", "text"]}),
+        req_schema("position|text"),
         |doc, p, ctx| {
             let pos = req_pt2(p, "position")?;
             let raw_text = req_str(p, "text")?.to_string();
@@ -2495,7 +2507,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "הוספת מידה",
         "Add Linear/Aligned Dimension",
-        json!({"required": ["p1", "p2"]}),
+        req_schema("p1|p2"),
         |doc, p, ctx| {
             let p1 = req_pt2(p, "p1")?;
             let p2 = req_pt2(p, "p2")?;
@@ -2539,7 +2551,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "חץ הפניה והערה",
         "Add Leader",
-        json!({"required": ["vertices", "text"]}),
+        req_schema("vertices|text"),
         |doc, p, ctx| {
             let arr = p
                 .get("vertices")
@@ -2578,7 +2590,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "יצירת טבלה",
         "Create Table",
-        json!({"required": ["position", "cells"]}),
+        req_schema("position|cells"),
         |doc, p, ctx| {
             let pos = req_pt2(p, "position")?;
             let rows_arr = p
@@ -2621,7 +2633,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "ענן תיקון",
         "Draw Revision Cloud",
-        json!({"required": ["polygon"]}),
+        req_schema("polygon"),
         |doc, p, ctx| {
             let poly = req_poly2(p, "polygon")?;
             let mut arcs = Vec::new();
@@ -2650,7 +2662,7 @@ fn register_drafting_2d_commands(reg: &mut CommandRegistry) {
         "draft_2d",
         "יצירת מיסוך",
         "Create Wipeout Mask",
-        json!({"required": ["boundary"]}),
+        req_schema("boundary"),
         |doc, p, ctx| {
             let boundary = req_poly2(p, "boundary")?;
             Ok(insert_drafting(
@@ -2853,7 +2865,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "הזזת עצמים",
         "Move Entities",
-        json!({"required": ["ids", "delta"]}),
+        req_schema("ids|delta"),
         |doc, p, _| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -2884,7 +2896,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "העתקת עצמים",
         "Copy Entities",
-        json!({"required": ["ids", "delta"]}),
+        req_schema("ids|delta"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -2923,7 +2935,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "סיבוב עצמים",
         "Rotate Entities",
-        json!({"required": ["ids", "center", "angle_rad"]}),
+        req_schema("ids|center|angle_rad"),
         |doc, p, _| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -2956,7 +2968,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "שינוי קנה מידה",
         "Scale Entities",
-        json!({"required": ["ids", "center", "factor"]}),
+        req_schema("ids|center|factor"),
         |doc, p, _| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -2992,7 +3004,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "שיקוף עצמים נבחרים סביב ציר",
         "Mirror Chosen Entities Across Axis",
-        json!({"required": ["ids", "axis_a", "axis_b"]}),
+        req_schema("ids|axis_a|axis_b"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -3050,7 +3062,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "מחיקת עצמים",
         "Erase Entities",
-        json!({"required": ["ids"]}),
+        req_schema("ids"),
         |doc, p, _| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -3081,7 +3093,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "חיתוך עקום לפי צד בחירה",
         "Trim Curve by Pick Side",
-        json!({"required": ["target_id", "cutter_ids", "pick_point"]}),
+        req_schema("target_id|cutter_ids|pick_point"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let tid = req_str(p, "target_id")?;
@@ -3139,7 +3151,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "הארכת עקום עד גבול",
         "Extend Curve to Boundary",
-        json!({"required": ["target_id", "boundary_ids", "pick_point"]}),
+        req_schema("target_id|boundary_ids|pick_point"),
         |doc, p, _| {
             let mut d = doc.clone();
             let tid = req_str(p, "target_id")?;
@@ -3183,7 +3195,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "היסט מדויק של עקום",
         "Exact Curve Offset",
-        json!({"required": ["source_id", "distance"]}),
+        req_schema("source_id|distance"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let sid = req_str(p, "source_id")?;
@@ -3225,7 +3237,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "עיגול פינה בין שני קווים",
         "Fillet Two Lines",
-        json!({"required": ["id1", "pick1", "id2", "pick2", "radius"]}),
+        req_schema("id1|pick1|id2|pick2|radius"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let id1 = req_str(p, "id1")?;
@@ -3290,7 +3302,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "קטימת פינה (פאזה)",
         "Chamfer Two Lines",
-        json!({"required": ["id1", "pick1", "id2", "pick2", "dist1", "dist2"]}),
+        req_schema("id1|pick1|id2|pick2|dist1|dist2"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let id1 = req_str(p, "id1")?;
@@ -3352,7 +3364,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "פיצול עקום בנקודה או מרווח",
         "Break Curve",
-        json!({"required": ["target_id", "p1"]}),
+        req_schema("target_id|p1"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let tid = req_str(p, "target_id")?;
@@ -3402,7 +3414,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "חיבור קווים וקשתות לפולילקו מדויק",
         "Join Curves into Exact Polyline",
-        json!({"required": ["ids"]}),
+        req_schema("ids"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -3458,7 +3470,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "פירוק פולילקו לקווים וקשתות מדויקים",
         "Explode Polyline into Exact Lines and Arcs",
-        json!({"required": ["id"]}),
+        req_schema("id"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let id = req_str(p, "id")?;
@@ -3502,7 +3514,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "מתיחת קודקודים בתוך חלון בחירה",
         "Stretch Vertices Inside Crossing Box",
-        json!({"required": ["ids", "box_min", "box_max", "delta"]}),
+        req_schema("ids|box_min|box_max|delta"),
         |doc, p, _| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -3544,7 +3556,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "מערך מלבני",
         "Rectangular Array",
-        json!({"required": ["source_id", "rows", "cols", "dx", "dy"]}),
+        req_schema("source_id|rows|cols|dx|dy"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let sid = req_str(p, "source_id")?;
@@ -3592,7 +3604,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "מערך מעגלי",
         "Polar Array",
-        json!({"required": ["source_id", "center", "count"]}),
+        req_schema("source_id|center|count"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let sid = req_str(p, "source_id")?;
@@ -3635,7 +3647,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "מערך לאורך עקום נתיב",
         "Path Array",
-        json!({"required": ["source_id", "path_id", "count"]}),
+        req_schema("source_id|path_id|count"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let sid = req_str(p, "source_id")?;
@@ -3683,7 +3695,7 @@ fn register_modify_2d_commands(reg: &mut CommandRegistry) {
         "modify_2d",
         "יישור עצמים לפי שתי נקודות מקור ויעד",
         "Align Entities by Two Reference Pairs",
-        json!({"required": ["ids", "src1", "dst1", "src2", "dst2"]}),
+        req_schema("ids|src1|dst1|src2|dst2"),
         |doc, p, _| {
             let mut d = doc.clone();
             let ids = req_ids(p, "ids")?;
@@ -3808,7 +3820,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "model_3d",
         "ציור מצולע על פאה קיימת או יצירת צורה חדשה",
         "Draw Polygon on Face (or Create New 3D Face)",
-        json!({"required": ["points"]}),
+        req_schema("points"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let pts = parse_pts3(p, "points")?;
@@ -3880,7 +3892,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "model_3d",
         "דחיפה ומשיכה של פאה (כולל ניקוב חור מלא ואיחוד מישורים)",
         "Push/Pull Face (with Push-Through Hole Cutting & Coplanar Merge)",
-        json!({"required": ["shape_id", "face_id", "distance"]}),
+        req_schema("shape_id|face_id|distance"),
         |doc, p, _| {
             let mut d = doc.clone();
             let sid = req_str(p, "shape_id")?;
@@ -3921,7 +3933,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "model_3d",
         "משיכת פרופיל לאורך נתיב תלת־ממדי",
         "Follow-Me Sweep Profile Along 3D Path",
-        json!({"required": ["profile", "path"]}),
+        req_schema("profile|path"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let profile = req_poly2(p, "profile")?;
@@ -3965,7 +3977,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "model_3d",
         "היסט פנימי או חיצוני על פאה",
         "Offset Face Boundary on Plane",
-        json!({"required": ["shape_id", "face_id", "distance"]}),
+        req_schema("shape_id|face_id|distance"),
         |doc, p, _| {
             let mut d = doc.clone();
             let sid = req_str(p, "shape_id")?;
@@ -4001,7 +4013,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "model_3d",
         "מציאת קווי חיתוך בין שתי צורות",
         "Intersect Faces Between Two Shapes",
-        json!({"required": ["shape_a", "shape_b"]}),
+        req_schema("shape_a|shape_b"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let a = req_str(p, "shape_a")?;
@@ -4071,7 +4083,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
             label: BilingualText::new(he, en),
             permission_tier: PermissionTier::Own,
             unknown_policy: UnknownOpaquePolicy::LeaveAloneRefuseEdit,
-            json_schema: json!({"required": ["target_id", "tool_id"]}),
+            json_schema: req_schema("target_id|tool_id"),
             exec: match mode {
                 0 => |doc, p, _| exec_boolean(doc, p, 0),
                 1 => |doc, p, _| exec_boolean(doc, p, 1),
@@ -4087,7 +4099,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "model_3d",
         "הוספת מישור חתך חי",
         "Add Section Plane",
-        json!({"required": ["origin", "normal"]}),
+        req_schema("origin|normal"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let origin = req_pt3(p, "origin")?;
@@ -4141,7 +4153,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "components",
         "איגוד צורות לרכיב עם מופע",
         "Create Component Definition & Instance",
-        json!({"required": ["name"]}),
+        req_schema("name"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let name = req_str(p, "name")?.to_string();
@@ -4236,7 +4248,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "components",
         "הפרדת מופע רכיב להגדרה ייחודית עצמאית",
         "Make Component Instance Unique",
-        json!({"required": ["instance_id"]}),
+        req_schema("instance_id"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let iid = req_str(p, "instance_id")?;
@@ -4299,7 +4311,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "בניית קיר פרמטרי",
         "Place Parametric Wall",
-        json!({"required": ["start", "end"]}),
+        req_schema("start|end"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -4382,7 +4394,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "הזזת קיר בניצב לציר עם עדכון חדרים, פתחים ומידות",
         "Move Wall Along Normal with Full Topological Consequences",
-        json!({"required": ["wall_id", "offset_m"]}),
+        req_schema("wall_id|offset_m"),
         |doc, p, _| {
             let mut d = doc.clone();
             let wid = find_wall_id(&d, req_str(p, "wall_id")?)?;
@@ -4416,7 +4428,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "מיקום דלת או חלון המתארחים בקיר",
         "Place Hosted Door / Window Opening on Wall",
-        json!({"required": ["host_wall_id", "offset_m", "kind", "width_m"]}),
+        req_schema("host_wall_id|offset_m|kind|width_m"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let wid = find_wall_id(&d, req_str(p, "host_wall_id")?)?;
@@ -4497,7 +4509,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "שינוי רוחב או היסט של פתח בקיר",
         "Resize or Shift Hosted Opening",
-        json!({"required": ["opening_id"]}),
+        req_schema("opening_id"),
         |doc, p, _| {
             let mut d = doc.clone();
             let oid = find_opening_id(&d, req_str(p, "opening_id")?)?;
@@ -4538,7 +4550,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "היפוך כיוון או ציר פתיחה של דלת",
         "Flip Door Swing Direction or Hinge Side",
-        json!({"required": ["opening_id"]}),
+        req_schema("opening_id"),
         |doc, p, _| {
             let mut d = doc.clone();
             let oid = find_opening_id(&d, req_str(p, "opening_id")?)?;
@@ -4584,7 +4596,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "יצירת תקרה / רצפה עם פתחים",
         "Place Slab with Optional Holes",
-        json!({"required": ["outline"]}),
+        req_schema("outline"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -4649,7 +4661,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "יצירת גג פרמטרי",
         "Place Parametric Roof",
-        json!({"required": ["outline", "form"]}),
+        req_schema("outline|form"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -4698,7 +4710,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         "building",
         "יצירת גרם מדרגות פרמטרי",
         "Place Parametric Stair",
-        json!({"required": ["start", "end", "risers"]}),
+        req_schema("start|end|risers"),
         |doc, p, ctx| {
             let mut d = doc.clone();
             let storey = p
@@ -4761,7 +4773,7 @@ fn register_model3d_and_building_commands(reg: &mut CommandRegistry) {
         ),
         permission_tier: PermissionTier::AlwaysAsk,
         unknown_policy: UnknownOpaquePolicy::LeaveAloneRefuseEdit,
-        json_schema: json!({"required": ["wall_id", "role", "by"]}),
+        json_schema: req_schema("wall_id|role|by"),
         exec: |doc, p, _| {
             let mut d = doc.clone();
             let wid = find_wall_id(&d, req_str(p, "wall_id")?)?;
