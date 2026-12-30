@@ -1821,7 +1821,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
         }
     }
 
-    // 7. Balcony & Stair Railings (posts + top handrail + translucent glass infill!)
+    // 7. Balcony & Stair Railings (metal pickets by default; translucent glass panel when labeled)
     for rl in doc.building.railings.values() {
         if let Some(sf) = storey_filter {
             if rl.storey != sf {
@@ -1838,6 +1838,9 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             .map(|s| s.elevation.value)
             .unwrap_or(0.0);
         let h = rl.height.value.clamp(0.6, 1.5);
+        let lbl_low = rl.label.to_lowercase();
+        let is_glass =
+            lbl_low.contains("glass") || lbl_low.contains("זכוכית") || lbl_low.contains("glaz");
         let mut fs = FaceSet::new();
         for seg in rl.points.windows(2) {
             let p0 = seg[0];
@@ -1850,49 +1853,120 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             let mid = p0.midpoint(p1);
             let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
             let hlen = len * 0.5;
-            // Top handrail
-            add_oriented_box(
-                &mut fs,
-                mid,
-                rot_deg,
-                -hlen,
-                hlen,
-                -0.03,
-                0.03,
-                elev + h - 0.05,
-                elev + h,
-                "mat_railing",
-            );
-            // Translucent glass balustrade infill
-            add_oriented_box(
-                &mut fs,
-                mid,
-                rot_deg,
-                -hlen,
-                hlen,
-                -0.01,
-                0.01,
-                elev + 0.06,
-                elev + h - 0.06,
-                "mat_glass",
-            );
-            // Posts at start, end, and every ~1.25 m
-            let n_posts = (len / 1.25).ceil().max(1.0) as usize;
-            for k in 0..=n_posts {
-                let t = (k as f64) / (n_posts as f64);
-                let post_pt = p0 + dir.scale(t * len);
+            if is_glass {
+                // Top handrail
                 add_oriented_box(
                     &mut fs,
-                    post_pt,
+                    mid,
                     rot_deg,
-                    -0.025,
-                    0.025,
-                    -0.025,
-                    0.025,
-                    elev,
+                    -hlen,
+                    hlen,
+                    -0.03,
+                    0.03,
+                    elev + h - 0.05,
                     elev + h,
                     "mat_railing",
                 );
+                // Translucent glass balustrade infill
+                add_oriented_box(
+                    &mut fs,
+                    mid,
+                    rot_deg,
+                    -hlen,
+                    hlen,
+                    -0.01,
+                    0.01,
+                    elev + 0.06,
+                    elev + h - 0.06,
+                    "mat_glass",
+                );
+                // Posts at start, end, and every ~1.25 m
+                let n_posts = (len / 1.25).ceil().max(1.0) as usize;
+                for k in 0..=n_posts {
+                    let t = (k as f64) / (n_posts as f64);
+                    let post_pt = p0 + dir.scale(t * len);
+                    add_oriented_box(
+                        &mut fs,
+                        post_pt,
+                        rot_deg,
+                        -0.025,
+                        0.025,
+                        -0.025,
+                        0.025,
+                        elev,
+                        elev + h,
+                        "mat_railing",
+                    );
+                }
+            } else {
+                // Standard architectural metal railing: top handrail, bottom rail, main posts,
+                // and slim vertical pickets with open air between bars.
+                add_oriented_box(
+                    &mut fs,
+                    mid,
+                    rot_deg,
+                    -hlen,
+                    hlen,
+                    -0.028,
+                    0.028,
+                    elev + h - 0.045,
+                    elev + h,
+                    "mat_railing",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    mid,
+                    rot_deg,
+                    -hlen,
+                    hlen,
+                    -0.022,
+                    0.022,
+                    elev + 0.07,
+                    elev + 0.105,
+                    "mat_railing",
+                );
+                let n_posts = (len / 1.20).ceil().max(1.0) as usize;
+                for k in 0..=n_posts {
+                    let t = (k as f64) / (n_posts as f64);
+                    let post_pt = p0 + dir.scale(t * len);
+                    add_oriented_box(
+                        &mut fs,
+                        post_pt,
+                        rot_deg,
+                        -0.0225,
+                        0.0225,
+                        -0.0225,
+                        0.0225,
+                        elev,
+                        elev + h,
+                        "mat_railing",
+                    );
+                }
+                let n_pickets = (len / 0.18).floor() as usize;
+                for k in 1..n_pickets {
+                    let dist = (k as f64) * 0.18;
+                    if dist >= len - 0.06 {
+                        break;
+                    }
+                    let post_spacing = len / (n_posts as f64);
+                    let rem = dist % post_spacing;
+                    if rem < 0.045 || (post_spacing - rem) < 0.045 {
+                        continue;
+                    }
+                    let picket_pt = p0 + dir.scale(dist);
+                    add_oriented_box(
+                        &mut fs,
+                        picket_pt,
+                        rot_deg,
+                        -0.007,
+                        0.007,
+                        -0.007,
+                        0.007,
+                        elev + 0.09,
+                        elev + h - 0.045,
+                        "mat_railing",
+                    );
+                }
             }
         }
         out.push(GeneratedBody {

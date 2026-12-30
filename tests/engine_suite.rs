@@ -1817,3 +1817,82 @@ fn test_49_multi_flight_u_stair_with_landing_and_waist() {
         "intermediate landing must float at mid-height"
     );
 }
+
+#[test]
+fn test_50_metal_vs_glass_balcony_railings() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F1".into(),
+        Storey {
+            id: "F1".into(),
+            name: BilingualText::new("קומה 1", "Floor 1"),
+            order: 1,
+            elevation: Val::from_drawing(3.30),
+            floor_to_floor: Val::from_drawing(3.30),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    doc.building.railings.insert(
+        "R-METAL".into(),
+        nimer_geom::document::Railing {
+            id: "R-METAL".into(),
+            label: "מעקה מתכת תקני".into(),
+            storey: "F1".into(),
+            points: vec![Point2::new(0.0, 0.0), Point2::new(3.0, 0.0)],
+            height: Val::from_drawing(1.05),
+            at: "balcony".into(),
+            room: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    let dl_metal = compile_display_list(&doc);
+    assert!(
+        dl_metal
+            .batches_3d
+            .iter()
+            .any(|b| b.material_id == "mat_railing"),
+        "metal railing must emit mat_railing pickets and rails"
+    );
+    assert!(
+        !dl_metal
+            .batches_3d
+            .iter()
+            .any(|b| b.material_id == "mat_glass"),
+        "metal railing must not emit glass infill"
+    );
+    let metal_tris: usize = dl_metal
+        .batches_3d
+        .iter()
+        .filter(|b| b.material_id == "mat_railing")
+        .map(|b| b.indices_u32.len() / 3)
+        .sum();
+    assert!(
+        metal_tris >= 12 * 10,
+        "expected handrails, posts, and vertical pickets, got {metal_tris} tris"
+    );
+
+    doc.building.railings.insert(
+        "R-GLASS".into(),
+        nimer_geom::document::Railing {
+            id: "R-GLASS".into(),
+            label: "מעקה זכוכית".into(),
+            storey: "F1".into(),
+            points: vec![Point2::new(0.0, 2.0), Point2::new(3.0, 2.0)],
+            height: Val::from_drawing(1.05),
+            at: "balcony".into(),
+            room: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    let dl_glass = compile_display_list(&doc);
+    assert!(
+        dl_glass
+            .batches_3d
+            .iter()
+            .any(|b| b.material_id == "mat_glass"),
+        "glass-labeled railing must emit mat_glass panel"
+    );
+}
