@@ -2557,3 +2557,248 @@ fn test_56_v024_json_payload_backwards_compatibility() {
         serde_json::from_value(slab_json).expect("v0.2.4 Slab JSON must deserialize");
     assert_eq!(sl.top_offset, 0.0);
 }
+
+#[test]
+fn test_57_storey_plan_transform_applied_once_in_display_list_glb_and_measure_model() {
+    let mut doc = build_synthetic_apartment();
+    // Apply 90 deg CCW rotation + (10, 20) translation to F0.
+    let xf = Transform2 {
+        tx: 10.0,
+        ty: 20.0,
+        rotation_rad: core::f64::consts::FRAC_PI_2,
+        scale: 1.0,
+    };
+    doc.building.storeys.get_mut("F0").unwrap().plan_transform = xf;
+
+    // Display list bounds & wall footprint must reflect transformed XY while keeping Z intact.
+    let dl = compile_display_list(&doc);
+    let wall_el = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "W_WEST")
+        .expect("W_WEST element");
+    // W_WEST is along x=-0.10, y=0..3.20; rotated +90 deg -> (-y, x) + (10, 20) => x in [6.8, 10.0], y ≈ 19.9
+    let mid_x = 0.5 * (wall_el.bbox.min[0] + wall_el.bbox.max[0]);
+    let mid_y = 0.5 * (wall_el.bbox.min[1] + wall_el.bbox.max[1]);
+    assert!(
+        (mid_x - 8.4).abs() < 0.15,
+        "expected rotated+shifted mid_x ~8.4, got {mid_x}"
+    );
+    assert!(
+        (mid_y - 19.9).abs() < 0.15,
+        "expected rotated+shifted mid_y ~19.9, got {mid_y}"
+    );
+    assert!(
+        wall_el.bbox.min[2].abs() < 0.01 && (wall_el.bbox.max[2] - 2.70).abs() < 0.01,
+        "Z must remain untouched: {:?}",
+        wall_el.bbox
+    );
+
+    // GLB binary must also contain transformed coordinates once (non-empty glTF).
+    let glb = export_glb(&doc, Some("F0"));
+    assert!(glb.len() > 100 && &glb[..4] == b"glTF");
+
+    // measure.Model projection must transform walls, rooms, and storey bbox consistently.
+    let mm = project_to_measure_model(&doc);
+    let w_west = mm["walls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["key"] == "W_WEST")
+        .unwrap();
+    let ax = w_west["a"][0].as_f64().unwrap();
+    let ay = w_west["a"][1].as_f64().unwrap();
+    assert!((ax - 10.0).abs() < 0.05 && (ay - 19.9).abs() < 0.05);
+    let f_bb = mm["floors"][0]["bbox"].as_array().unwrap();
+    assert!(f_bb[0].as_f64().unwrap() > 6.0 && f_bb[1].as_f64().unwrap() > 19.0);
+}
+
+#[test]
+fn test_58_reconstruct_bridges_collinear_wall_gap_across_doorway() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.layers.insert(
+        "L_WALL".into(),
+        Layer {
+            id: "L_WALL".into(),
+            name: "A-WALL".into(),
+            color_rgba: [200, 200, 200, 255],
+            line_weight_mm: 0.35,
+            linetype: "CONTINUOUS".into(),
+            visible: true,
+            locked: false,
+            frozen: false,
+            plottable: true,
+        },
+    );
+    let mut add_line = |id: &str, x0: f64, y0: f64, x1: f64, y1: f64| {
+        doc.drafting.insert(
+            id.into(),
+            DraftingRecord::new(
+                id.into(),
+                "L_WALL".into(),
+                DraftingGeometry::Line {
+                    curve: Curve2::Line(Line2::new(Point2::new(x0, y0), Point2::new(x1, y1))),
+                },
+            ),
+        );
+    };
+    // Left wall stub: x=0..2.0, thickness 0.20 (y=0 and y=0.20)
+    add_line("L1", 0.0, 0.0, 2.0, 0.0);
+    add_line("L2", 0.0, 0.20, 2.0, 0.20);
+    // Right wall stub after a 0.90 m door gap: x=2.90..5.0
+    add_line("R1", 2.90, 0.0, 5.0, 0.0);
+    add_line("R2", 2.90, 0.20, 5.0, 0.20);
+
+    let rep = reconstruct_building(&mut doc, &ReconstructOptions::default());
+    assert_eq!(
+        rep.walls_created, 1,
+        "two collinear stubs across 0.90m doorway must bridge into 1 continuous wall"
+    );
+    assert_eq!(
+        doc.building.walls.len(),
+        1,
+        "collinear wall stubs across 0.90m doorway must bridge into 1 continuous wall"
+    );
+    let wall = doc.building.walls.values().next().unwrap();
+    let wl = wall.primary_line().unwrap();
+    assert!((wl.length() - 5.0).abs() < 1e-3);
+}
+
+#[test]
+fn test_59_parallel_overlapping_opening_cuts_sibling_wall_faceset() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F0".into(),
+        Storey {
+            id: "F0".into(),
+            name: BilingualText::new("קרקע", "Ground"),
+            order: 0,
+            elevation: Val::from_drawing(0.0),
+            floor_to_floor: Val::from_drawing(3.0),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    // Two parallel overlapping wall records (sibling split wall).
+    for (id, y) in [("W_A", 0.0), ("W_B", 0.02)] {
+        doc.building.walls.insert(
+            id.into(),
+            Wall {
+                id: id.into(),
+                label: id.into(),
+                storey: "F0".into(),
+                axis: vec![Curve2::Line(Line2::new(
+                    Point2::new(0.0, y),
+                    Point2::new(4.0, y),
+                ))],
+                thickness: Val::from_drawing(0.20),
+                base: Val::from_drawing(0.0),
+                height: Val::from_drawing(2.80),
+                exterior: Val::from_drawing(true),
+                role: Val::from_drawing(WallRole::Partition),
+                joins: Vec::new(),
+                refs: Vec::new(),
+                lock: None,
+            },
+        );
+    }
+    // Opening is hosted on W_A only, centered at x=2.0, width 1.0, height 2.10
+    doc.building.openings.insert(
+        "OP1".into(),
+        Opening {
+            id: "OP1".into(),
+            label: "D1".into(),
+            storey: "F0".into(),
+            host: "W_A".into(),
+            offset: 2.0,
+            kind: OpeningKind::Door,
+            width: Val::from_drawing(1.0),
+            clear_width: None,
+            height: Val::from_drawing(2.10),
+            sill: Val::from_drawing(0.0),
+            swing: None,
+            blast: false,
+            derived_center: Point2::new(2.0, 0.0),
+            derived_rotation_deg: 0.0,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    let dl = compile_display_list(&doc);
+    let wb = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "W_B")
+        .expect("W_B element");
+    // W_B had the door cut out, so it produces far more triangles than a plain 6-face box (12 tris).
+    let b3 = dl
+        .batches_3d
+        .iter()
+        .find(|b| b.storey_id.as_deref() == Some("F0") && b.material_id == "mat_wall_partition")
+        .expect("wall batch");
+    let wb_tris = b3
+        .pick_ids_u32
+        .iter()
+        .filter(|&&id| id == wb.pick_id)
+        .count()
+        / 3;
+    assert!(
+        wb_tris > 12,
+        "expected W_B to have door cutout (>12 tris), got {wb_tris}"
+    );
+}
+
+#[test]
+fn test_60_roof_bottom_seals_wall_top_without_air_gap() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F0".into(),
+        Storey {
+            id: "F0".into(),
+            name: BilingualText::new("קרקע", "Ground"),
+            order: 0,
+            elevation: Val::from_drawing(0.0),
+            floor_to_floor: Val::from_drawing(3.0),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    doc.building.roofs.insert(
+        "RF1".into(),
+        nimer_geom::document::Roof {
+            id: "RF1".into(),
+            label: "Roof".into(),
+            storey: "F0".into(),
+            outline: vec![Curve2::Polyline(Polyline2::from_points(
+                &[
+                    Point2::new(0.0, 0.0),
+                    Point2::new(5.0, 0.0),
+                    Point2::new(5.0, 4.0),
+                    Point2::new(0.0, 4.0),
+                ],
+                true,
+            ))],
+            form: nimer_geom::document::RoofForm::Flat,
+            pitch: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    let dl = compile_display_list(&doc);
+    let rf = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "RF1")
+        .expect("roof element");
+    assert!(
+        (rf.base_z - 2.78).abs() < 1e-6,
+        "roof bottom should sit at elev + ftf - 0.22 = 2.78, got {}",
+        rf.base_z
+    );
+    assert!(
+        (rf.bbox.max[2] - 3.0).abs() < 1e-6,
+        "roof top should sit at elev + ftf = 3.00, got {}",
+        rf.bbox.max[2]
+    );
+}

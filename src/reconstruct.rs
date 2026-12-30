@@ -327,7 +327,8 @@ pub fn reconstruct_building(
         !dup_of_structural
     });
 
-    // 3. Heal L and T corner intersections between paired wall centerlines so room loops close tightly!
+    // 3. Bridge collinear wall gaps across hosted openings (0.42..4.20 m) and heal L/T corners!
+    bridge_collinear_wall_gaps(&mut created_walls);
     heal_wall_centerline_corners(&mut created_walls);
 
     let mut wall_layer_map: BTreeMap<Id, String> = BTreeMap::new();
@@ -865,6 +866,72 @@ fn insert_hosted_opening(
             lock: None,
         },
     );
+}
+
+/// Bridge collinear wall stubs separated by an opening gap (`0.42..=4.20 m`) on the same layer
+/// with matching thickness (`<= 0.08 m`) and lateral alignment (`<= max(t1, t2) * 0.5 + 0.08 m`).
+fn bridge_collinear_wall_gaps(walls: &mut Vec<(Wall, String)>) {
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        let n = walls.len();
+        'outer: for i in 0..n {
+            let (Some(li), th_i) = (walls[i].0.primary_line(), walls[i].0.thickness.value) else {
+                continue;
+            };
+            let Some(dir_i) = li.direction() else {
+                continue;
+            };
+            let len_i = li.length();
+            for j in (i + 1)..n {
+                if walls[i].1 != walls[j].1 {
+                    continue;
+                }
+                let th_j = walls[j].0.thickness.value;
+                if (th_i - th_j).abs() > 0.08 {
+                    continue;
+                }
+                let Some(lj) = walls[j].0.primary_line() else {
+                    continue;
+                };
+                let Some(dir_j) = lj.direction() else {
+                    continue;
+                };
+                if dir_i.cross(dir_j).abs() > WALL_PARALLEL_SIN_TOL {
+                    continue;
+                }
+                let mid_j = lj.start.midpoint(lj.end);
+                let perp = (mid_j - li.start).cross(dir_i).abs();
+                if perp > th_i.max(th_j) * 0.5 + 0.08 {
+                    continue;
+                }
+                let s0 = (lj.start - li.start).dot(dir_i);
+                let s1 = (lj.end - li.start).dot(dir_i);
+                let j_lo = s0.min(s1);
+                let j_hi = s0.max(s1);
+                let gap = if j_lo > len_i {
+                    j_lo - len_i
+                } else if j_hi < 0.0 {
+                    -j_hi
+                } else {
+                    continue; // overlapping segments are already contiguous
+                };
+                if (0.42..=4.20).contains(&gap) {
+                    let span_lo = j_lo.min(0.0);
+                    let span_hi = j_hi.max(len_i);
+                    let new_start = (li.start + dir_i.scale(span_lo)).normalized();
+                    let new_end = (li.start + dir_i.scale(span_hi)).normalized();
+                    walls[i].0.axis = vec![Curve2::Line(Line2::new(new_start, new_end))];
+                    walls[i].0.thickness.value = normalize_zero(0.5 * (th_i + th_j));
+                    let extra_refs = walls[j].0.refs.clone();
+                    walls[i].0.refs.extend(extra_refs);
+                    walls.remove(j);
+                    merged_any = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
 }
 
 fn heal_wall_centerline_corners(walls: &mut [(Wall, String)]) {

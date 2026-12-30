@@ -33,7 +33,7 @@ fn confidence_str(c: Confidence) -> &'static str {
 }
 use crate::kernel2d::Curve2;
 use crate::math::{
-    d_cos, d_sin, normalize_zero, point_in_polygon, BBox3, Point2, Point3, Vec2, Vec3,
+    d_cos, d_sin, normalize_zero, point_in_polygon, BBox3, Point2, Point3, Transform2, Vec2, Vec3,
 };
 use crate::radial3d::FaceSet;
 
@@ -1478,7 +1478,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
         }
     }
 
-    // 5. Parametric Roofs
+    // 5. Parametric Roofs (bottom sits at `elev + ftf - roof_th` to seal wall tops with zero air gap)
     for roof in doc.building.roofs.values() {
         if let Some(sf) = storey_filter {
             if roof.storey != sf {
@@ -1493,11 +1493,13 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             .unwrap_or((0.0, 3.0));
         let outer_pts = collect_curve_loop_points(&roof.outline);
         if outer_pts.len() >= 3 {
+            let roof_th = 0.22;
+            let z_bot = elev + ftf - roof_th;
             if let Some((fs, _)) = FaceSet::make_extruded_polygon(
                 &outer_pts,
                 &[],
-                elev + ftf,
-                0.22,
+                z_bot,
+                roof_th,
                 Some("mat_roof".into()),
             ) {
                 out.push(GeneratedBody {
@@ -1509,8 +1511,8 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                     source: "drawing".into(),
                     locked: roof.lock.as_ref().map(|l| l.is_locked()).unwrap_or(false),
                     footprint: outer_pts,
-                    base_z: elev + ftf,
-                    height_m: 0.22,
+                    base_z: z_bot,
+                    height_m: roof_th,
                     faces: fs,
                 });
             }
@@ -1952,7 +1954,80 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
         });
     }
 
+    // Apply each storey's `plan_transform` once uniformly to all storey-scoped 3D bodies and footprints.
+    for body in &mut out {
+        if let Some(ref sid) = body.storey_id {
+            if let Some(st) = doc.building.storeys.get(sid) {
+                let xf = st.plan_transform;
+                if !is_identity_transform(&xf) {
+                    transform_faceset_2d(&mut body.faces, &xf);
+                    for p in &mut body.footprint {
+                        *p = xf.apply(*p);
+                    }
+                }
+            }
+        }
+    }
+
     out
+}
+
+fn is_identity_transform(xf: &Transform2) -> bool {
+    xf.tx.abs() < 1e-12
+        && xf.ty.abs() < 1e-12
+        && xf.rotation_rad.abs() < 1e-12
+        && (xf.scale - 1.0).abs() < 1e-12
+}
+
+fn transform_faceset_2d(fs: &mut FaceSet, xf: &Transform2) {
+    if is_identity_transform(xf) {
+        return;
+    }
+    let scale_abs = xf.scale.abs().max(1e-9);
+    let sgn = if xf.scale < 0.0 { -1.0 } else { 1.0 };
+    let c = d_cos(xf.rotation_rad) * sgn;
+    let s = d_sin(xf.rotation_rad) * sgn;
+    for p in fs.vertices.values_mut() {
+        let p2 = xf.apply(Point2::new(p.x, p.y));
+        p.x = p2.x;
+        p.y = p2.y;
+    }
+    for f in fs.faces.values_mut() {
+        let old_n = f.plane.normal;
+        let old_p0 = Point3::new(
+            -f.plane.d * old_n.x,
+            -f.plane.d * old_n.y,
+            -f.plane.d * old_n.z,
+        );
+        let new_p0_xy = xf.apply(Point2::new(old_p0.x, old_p0.y));
+        let new_p0 = Point3::new(new_p0_xy.x, new_p0_xy.y, old_p0.z);
+        let rnx = (old_n.x * c - old_n.y * s) / scale_abs;
+        let rny = (old_n.x * s + old_n.y * c) / scale_abs;
+        let rnz = old_n.z;
+        let rlen = libm::sqrt(rnx * rnx + rny * rny + rnz * rnz);
+        if rlen > 1e-12 {
+            let nn = Vec3::new(rnx / rlen, rny / rlen, rnz / rlen);
+            f.plane.normal = nn;
+            f.plane.d = normalize_zero(-(nn.x * new_p0.x + nn.y * new_p0.y + nn.z * new_p0.z));
+        }
+        let uvo = xf.apply(Point2::new(
+            f.uv_projection.origin.x,
+            f.uv_projection.origin.y,
+        ));
+        f.uv_projection.origin = Point3::new(uvo.x, uvo.y, f.uv_projection.origin.z);
+        let ux = f.uv_projection.u_axis;
+        let vx = f.uv_projection.v_axis;
+        f.uv_projection.u_axis = Vec3::new(ux.x * c - ux.y * s, ux.x * s + ux.y * c, ux.z);
+        f.uv_projection.v_axis = Vec3::new(vx.x * c - vx.y * s, vx.x * s + vx.y * c, vx.z);
+    }
+}
+
+fn storey_point_world(doc: &CanonicalDocument, storey_id: &str, p: Point2) -> Point2 {
+    doc.building
+        .storeys
+        .get(storey_id)
+        .map(|s| s.plan_transform.apply(p))
+        .unwrap_or(p)
 }
 
 fn strip_closing_duplicate(mut pts: Vec<Point2>) -> Vec<Point2> {
@@ -1985,17 +2060,36 @@ fn synthesize_wall_faceset(
     };
 
     // Collect exact hosted rectangular cutouts [t_lo, t_hi] x [oz_lo, oz_hi] in wall coords.
-    // Opening sill elevations are storey-relative, clamped cleanly into [z0, z_top].
+    // Includes both direct `op.host == wall.id` openings and parallel overlapping same-storey
+    // openings within `wall.thickness * 0.65 + 0.14 m` and 12 deg.
     let mut holes: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut t_breaks: Vec<f64> = vec![0.0, wlen];
     for op in doc.building.openings.values() {
-        if op.host != wall.id {
+        if op.storey != wall.storey {
             continue;
         }
-        let off = op.offset.clamp(0.0, wlen);
         let hw = (0.5 * op.width.value).max(0.12);
-        let t_lo = (off - hw).max(0.0);
-        let t_hi = (off + hw).min(wlen);
+        let (t_lo, t_hi) = if op.host == wall.id {
+            let off = op.offset.clamp(0.0, wlen);
+            ((off - hw).max(0.0), (off + hw).min(wlen))
+        } else {
+            let op_rad = op.derived_rotation_deg.to_radians();
+            let op_dir = Vec2::new(d_cos(op_rad), d_sin(op_rad));
+            // sin(12 deg) ~= 0.2079
+            if dir.cross(op_dir).abs() > 0.2079 {
+                continue;
+            }
+            let rel = op.derived_center - line.start;
+            let perp_dist = rel.cross(dir).abs();
+            if perp_dist > wall.thickness.value * 0.65 + 0.14 {
+                continue;
+            }
+            let off = rel.dot(dir);
+            if off + hw <= 0.04 || off - hw >= wlen - 0.04 {
+                continue;
+            }
+            ((off - hw).max(0.0), (off + hw).min(wlen))
+        };
         if t_hi - t_lo < 0.04 {
             continue;
         }
@@ -2683,7 +2777,7 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
                 "width_m": sp.min_width_m,
                 "height_m": height_m,
                 "height_source": if height_m.is_some() { Some(source_str(sp.ceiling.source)) } else { None },
-                "outline": sp.polygon.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+                "outline": sp.polygon.iter().map(|&p| storey_point_world(doc, &sp.storey, p).to_array()).collect::<Vec<_>>(),
                 "stated_area_m2": sp.stated_area.as_ref().map(|v| v.value),
                 "source": source_str(sp.use_kind.source),
                 "confidence": confidence_str(sp.use_kind.confidence),
@@ -2721,8 +2815,8 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
             Some(json!({
                 "key": w.label,
                 "floor": w.storey,
-                "a": l.start.to_array(),
-                "b": l.end.to_array(),
+                "a": storey_point_world(doc, &w.storey, l.start).to_array(),
+                "b": storey_point_world(doc, &w.storey, l.end).to_array(),
                 "thickness_m": w.thickness.value,
                 "kind": kind,
                 "rooms": adj_rooms,
@@ -2760,16 +2854,34 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
             let room_index = joined_rooms
                 .first()
                 .and_then(|rk| space_list.iter().position(|s| &s.label == rk));
-            // Use clear_width when evidenced; otherwise nominal width for `measure.Opening.width_m`
+            let xf_opt = doc
+                .building
+                .storeys
+                .get(&op.storey)
+                .map(|s| s.plan_transform);
+            let op_center_w = storey_point_world(doc, &op.storey, op.derived_center);
+            let op_rot_w = xf_opt
+                .map(|xf| {
+                    let sgn = if xf.scale < 0.0 { 180.0 } else { 0.0 };
+                    normalize_zero(
+                        (op.derived_rotation_deg + xf.rotation_rad.to_degrees() + sgn)
+                            .rem_euclid(360.0),
+                    )
+                })
+                .unwrap_or(op.derived_rotation_deg);
+            let op_scale_w = xf_opt.map(|xf| xf.scale.abs()).unwrap_or(1.0);
             let effective_w = op
                 .clear_width
                 .as_ref()
                 .map(|cw| cw.value)
-                .unwrap_or(op.width.value);
-            let half = dir.scale(0.5 * effective_w);
+                .unwrap_or(op.width.value)
+                * op_scale_w;
+            let rad_w = op_rot_w.to_radians();
+            let dir_w = Vec2::new(d_cos(rad_w), d_sin(rad_w));
+            let half = dir_w.scale(0.5 * effective_w);
             let outline = vec![
-                (op.derived_center - half).to_array(),
-                (op.derived_center + half).to_array(),
+                (op_center_w - half).to_array(),
+                (op_center_w + half).to_array(),
             ];
             json!({
                 "id": op.id,
@@ -2779,12 +2891,12 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
                 "room_index": room_index,
                 "rooms": joined_rooms,
                 "width_m": effective_w,
-                "nominal_width_m": op.width.value,
+                "nominal_width_m": op.width.value * op_scale_w,
                 "clear_width_known": op.clear_width.is_some(),
                 "height_m": Some(op.height.value),
                 "sill_m": Some(op.sill.value),
-                "at": op.derived_center.to_array(),
-                "rotation": op.derived_rotation_deg,
+                "at": op_center_w.to_array(),
+                "rotation": op_rot_w,
                 "outline": outline,
                 "tag": op.label,
                 "block": "",
@@ -2807,10 +2919,10 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
                     let d = (f.end - f.start).normalized()?;
                     let n = d.perp_left().scale(0.5 * f.width_m);
                     Some(vec![
-                        (f.start - n).to_array(),
-                        (f.end - n).to_array(),
-                        (f.end + n).to_array(),
-                        (f.start + n).to_array(),
+                        storey_point_world(doc, &st.storey, f.start - n).to_array(),
+                        storey_point_world(doc, &st.storey, f.end - n).to_array(),
+                        storey_point_world(doc, &st.storey, f.end + n).to_array(),
+                        storey_point_world(doc, &st.storey, f.start + n).to_array(),
                     ])
                 })
                 .unwrap_or_default();
@@ -2842,7 +2954,7 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
             json!({
                 "key": r.label,
                 "floor": r.storey,
-                "points": r.points.iter().map(|p| p.to_array()).collect::<Vec<_>>(),
+                "points": r.points.iter().map(|&p| storey_point_world(doc, &r.storey, p).to_array()).collect::<Vec<_>>(),
                 "height_m": r.height.value,
                 "at": r.at,
                 "room": r.room,
@@ -2933,24 +3045,38 @@ pub fn project_to_measure_model(doc: &CanonicalDocument) -> serde_json::Value {
 
 fn storey_bbox_2d(doc: &CanonicalDocument, storey_id: &str) -> [f64; 4] {
     let mut b = crate::math::BBox2::empty();
+    let xf = doc
+        .building
+        .storeys
+        .get(storey_id)
+        .map(|s| s.plan_transform)
+        .unwrap_or_else(Transform2::identity);
     for w in doc.building.walls.values() {
         if w.storey == storey_id {
             for c in &w.axis {
-                b = b.union(&c.bbox());
+                let cb = c.bbox();
+                b.include_point(xf.apply(cb.min));
+                b.include_point(xf.apply(Point2::new(cb.max.x, cb.min.y)));
+                b.include_point(xf.apply(cb.max));
+                b.include_point(xf.apply(Point2::new(cb.min.x, cb.max.y)));
             }
         }
     }
     for sp in doc.building.spaces.values() {
         if sp.storey == storey_id {
             for &pt in &sp.polygon {
-                b.include_point(pt);
+                b.include_point(xf.apply(pt));
             }
         }
     }
     for sl in doc.building.slabs.values() {
         if sl.storey == storey_id {
             for c in &sl.outline {
-                b = b.union(&c.bbox());
+                let cb = c.bbox();
+                b.include_point(xf.apply(cb.min));
+                b.include_point(xf.apply(Point2::new(cb.max.x, cb.min.y)));
+                b.include_point(xf.apply(cb.max));
+                b.include_point(xf.apply(Point2::new(cb.min.x, cb.max.y)));
             }
         }
     }
