@@ -1426,7 +1426,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                 .map(|h| collect_curve_loop_points(h))
                 .filter(|pts| pts.len() >= 3)
                 .collect();
-            let lab_up = slab.label.to_uppercase();
+            let lab_up = slab.label.to_ascii_uppercase();
             let mat = if lab_up.contains("GRASS")
                 || lab_up.contains("EARTH")
                 || slab.label.contains("דשא")
@@ -1463,23 +1463,43 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
         }
     }
 
-    // 5. Parametric Roofs (bottom sits at `elev + ftf - roof_th` to seal wall tops with zero air gap)
+    // 5. Parametric Roofs (seat flush at `elev` on Roof/parapet storeys, on wall tops when full walls exist, or at `elev + ftf - roof_th` otherwise)
     for roof in doc.building.roofs.values() {
         if let Some(sf) = storey_filter {
             if roof.storey != sf {
                 continue;
             }
         }
-        let (elev, ftf) = doc
+        let (elev, ftf, is_roof_named) = doc
             .building
             .storeys
             .get(&roof.storey)
-            .map(|s| (s.elevation.value, s.floor_to_floor.value))
-            .unwrap_or((0.0, 3.0));
+            .map(|s| {
+                let rn = s.name.he.contains("גג")
+                    || s.name.he.to_ascii_lowercase().contains("roof")
+                    || s.name.en.to_ascii_lowercase().contains("roof");
+                (s.elevation.value, s.floor_to_floor.value, rn)
+            })
+            .unwrap_or((0.0, 3.0, false));
         let outer_pts = collect_curve_loop_points(&roof.outline);
         if outer_pts.len() >= 3 {
             let roof_th = 0.22;
-            let z_bot = elev + ftf - roof_th;
+            let max_wall_h = doc
+                .building
+                .walls
+                .values()
+                .filter(|w| w.storey == roof.storey)
+                .map(|w| w.height.value)
+                .fold(0.0_f64, f64::max);
+            // On a dedicated Roof parapet storey (walls <= 1.25 m or named Roof/גג with low/no walls),
+            // seat the flat roof slab flush at `elev` inside the parapet walls rather than floating at `elev + ftf`.
+            let z_bot = if max_wall_h <= 1.25 && (is_roof_named || max_wall_h > 0.0) {
+                elev - roof_th
+            } else if max_wall_h > 1.25 {
+                elev + max_wall_h - roof_th
+            } else {
+                elev + ftf - roof_th
+            };
             if let Some((fs, _)) = FaceSet::make_extruded_polygon(
                 &outer_pts,
                 &[],

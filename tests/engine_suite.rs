@@ -2802,3 +2802,156 @@ fn test_60_roof_bottom_seals_wall_top_without_air_gap() {
         rf.bbox.max[2]
     );
 }
+
+#[test]
+fn test_61_flat_roof_on_roof_parapet_storey_seats_at_elevation() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "RF_LVL".into(),
+        Storey {
+            id: "RF_LVL".into(),
+            name: BilingualText::new("גג", "Roof"),
+            order: 2,
+            elevation: Val::from_drawing(6.0),
+            floor_to_floor: Val::from_drawing(2.65),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    // Low parapet walls (0.609 m) around the roof perimeter
+    for (id, p0, p1) in [
+        ("PW1", Point2::new(0.0, 0.0), Point2::new(6.0, 0.0)),
+        ("PW2", Point2::new(6.0, 0.0), Point2::new(6.0, 5.0)),
+    ] {
+        doc.building.walls.insert(
+            id.into(),
+            Wall {
+                id: id.into(),
+                label: id.into(),
+                storey: "RF_LVL".into(),
+                axis: vec![Curve2::Line(Line2::new(p0, p1))],
+                thickness: Val::from_drawing(0.20),
+                base: Val::from_drawing(0.0),
+                height: Val::from_drawing(0.609),
+                exterior: Val::from_drawing(true),
+                role: Val::from_drawing(WallRole::Partition),
+                joins: Vec::new(),
+                refs: Vec::new(),
+                lock: None,
+            },
+        );
+    }
+    doc.building.roofs.insert(
+        "RF_FLAT".into(),
+        nimer_geom::document::Roof {
+            id: "RF_FLAT".into(),
+            label: "FlatRoof".into(),
+            storey: "RF_LVL".into(),
+            outline: vec![Curve2::Polyline(Polyline2::from_points(
+                &[
+                    Point2::new(0.0, 0.0),
+                    Point2::new(6.0, 0.0),
+                    Point2::new(6.0, 5.0),
+                    Point2::new(0.0, 5.0),
+                ],
+                true,
+            ))],
+            form: nimer_geom::document::RoofForm::Flat,
+            pitch: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    let dl = compile_display_list(&doc);
+    let rf = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "RF_FLAT")
+        .expect("flat roof element");
+    assert!(
+        (rf.base_z - 5.78).abs() < 1e-6,
+        "flat roof on Roof parapet storey should sit at elev - 0.22 = 5.78 (not 8.43), got {}",
+        rf.base_z
+    );
+    assert!(
+        (rf.bbox.max[2] - 6.0).abs() < 1e-6,
+        "flat roof top on Roof parapet storey should sit flush at elev = 6.00, got {}",
+        rf.bbox.max[2]
+    );
+}
+
+#[test]
+fn test_62_roof_on_habitable_storey_with_full_walls_seats_on_wall_tops() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F1".into(),
+        Storey {
+            id: "F1".into(),
+            name: BilingualText::new("קומה א", "Level 1"),
+            order: 1,
+            elevation: Val::from_drawing(3.0),
+            floor_to_floor: Val::from_drawing(3.0),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    doc.building.walls.insert(
+        "W1".into(),
+        Wall {
+            id: "W1".into(),
+            label: "W1".into(),
+            storey: "F1".into(),
+            axis: vec![Curve2::Line(Line2::new(
+                Point2::new(0.0, 0.0),
+                Point2::new(5.0, 0.0),
+            ))],
+            thickness: Val::from_drawing(0.20),
+            base: Val::from_drawing(0.0),
+            height: Val::from_drawing(2.80),
+            exterior: Val::from_drawing(true),
+            role: Val::from_drawing(WallRole::Partition),
+            joins: Vec::new(),
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.roofs.insert(
+        "RF_TOP".into(),
+        nimer_geom::document::Roof {
+            id: "RF_TOP".into(),
+            label: "TopRoof".into(),
+            storey: "F1".into(),
+            outline: vec![Curve2::Polyline(Polyline2::from_points(
+                &[
+                    Point2::new(0.0, 0.0),
+                    Point2::new(5.0, 0.0),
+                    Point2::new(5.0, 4.0),
+                    Point2::new(0.0, 4.0),
+                ],
+                true,
+            ))],
+            form: nimer_geom::document::RoofForm::Flat,
+            pitch: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    let dl = compile_display_list(&doc);
+    let rf = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "RF_TOP")
+        .expect("top roof element");
+    assert!(
+        (rf.base_z - 5.58).abs() < 1e-6,
+        "roof on habitable storey with 2.80 m walls should sit at elev + 2.80 - 0.22 = 5.58, got {}",
+        rf.base_z
+    );
+    assert!(
+        (rf.bbox.max[2] - 5.80).abs() < 1e-6,
+        "roof top should sit flush with wall tops at elev + 2.80 = 5.80, got {}",
+        rf.bbox.max[2]
+    );
+}
