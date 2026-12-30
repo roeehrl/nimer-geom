@@ -835,6 +835,9 @@ pub fn reconstruct_building(
     let mut dummy_areas = BTreeMap::new();
     doc.recompute_spaces(&mut dummy_followed, &mut dummy_areas);
 
+    // Flip clearly backwards fixtures (front jammed < 0.25 m into a wall, back open > 0.45 m)
+    orient_fixtures_against_walls(doc, &storey_id);
+
     // 6. Run Multi-Evidence Wall Role Judge on every wall!
     let judge_ctx = WallJudgeContext {
         wall_layers: wall_layer_map,
@@ -1062,7 +1065,7 @@ fn insert_hosted_opening(
     );
 }
 
-/// Bridge collinear wall stubs separated by an opening gap (`0.42..=4.20 m`) on the same layer
+/// Bridge collinear wall stubs separated by a gap (`0.02..=4.20 m`) on the same layer
 /// with matching thickness (`<= 0.08 m`) and lateral alignment (`<= max(t1, t2) * 0.5 + 0.08 m`).
 fn bridge_collinear_wall_gaps(walls: &mut Vec<(Wall, String)>) {
     let mut merged_any = true;
@@ -1110,7 +1113,7 @@ fn bridge_collinear_wall_gaps(walls: &mut Vec<(Wall, String)>) {
                 } else {
                     continue; // overlapping segments are already contiguous
                 };
-                if (0.42..=4.20).contains(&gap) {
+                if (0.02..=4.20).contains(&gap) {
                     let span_lo = j_lo.min(0.0);
                     let span_hi = j_hi.max(len_i);
                     let new_start = (li.start + dir_i.scale(span_lo)).normalized();
@@ -1195,6 +1198,61 @@ fn extract_hatch_wall_faces(outer_boundary: &[Curve2], unit_scale: f64) -> Optio
 }
 
 #[inline(never)]
+fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
+    let wall_lines: Vec<Line2> = doc
+        .building
+        .walls
+        .values()
+        .filter(|w| w.storey == storey_id)
+        .filter_map(|w| w.primary_line())
+        .collect();
+    if wall_lines.is_empty() {
+        return;
+    }
+    for fx in doc.building.fixtures.values_mut() {
+        if fx.storey != storey_id {
+            continue;
+        }
+        let (lfx, lfy) = match fx.kind.as_str() {
+            "bed_single" | "bed_double" | "bed" => (1.0, 0.0),
+            "wc" | "toilet" | "washer" => (0.0, 1.0),
+            "wardrobe" => (0.0, -1.0),
+            _ => continue,
+        };
+        let rad = fx.rotation_deg.to_radians();
+        let (s, c) = (d_sin(rad), d_cos(rad));
+        let fdir = Vec2::new(lfx * c - lfy * s, lfx * s + lfy * c);
+        let half_front = if lfx.abs() > 0.5 {
+            fx.width_m * 0.5
+        } else {
+            fx.depth_m * 0.5
+        };
+        let front_edge = fx.position + fdir.scale(half_front);
+        let back_edge = fx.position - fdir.scale(half_front);
+        let nearest = |origin: Point2, dir: Vec2| -> f64 {
+            let mut best = 99.0_f64;
+            for &seg in &wall_lines {
+                let sv = seg.end - seg.start;
+                let denom = dir.x * sv.y - dir.y * sv.x;
+                if denom.abs() < 1.0e-9 {
+                    continue;
+                }
+                let q = seg.start - origin;
+                let t = (q.x * sv.y - q.y * sv.x) / denom;
+                let u = (q.x * dir.y - q.y * dir.x) / denom;
+                if t >= 0.0 && (-1.0e-4..=1.0 + 1.0e-4).contains(&u) && t < best {
+                    best = t;
+                }
+            }
+            best
+        };
+        if nearest(front_edge, fdir) < 0.25 && nearest(back_edge, fdir.scale(-1.0)) > 0.45 {
+            fx.rotation_deg = normalize_zero((fx.rotation_deg + 180.0).rem_euclid(360.0));
+        }
+    }
+}
+
+#[inline(never)]
 fn heal_wall_centerline_corners(walls: &mut [(Wall, String)]) {
     let n = walls.len();
     for _pass in 0..2 {
@@ -1215,8 +1273,10 @@ fn heal_wall_centerline_corners(walls: &mut [(Wall, String)]) {
                 let Some(ix) = infinite_line_intersection(li, lj) else {
                     continue;
                 };
-                let snap_limit =
-                    0.65 * (walls[i].0.thickness.value + walls[j].0.thickness.value) + 0.15;
+                let th_i = walls[i].0.thickness.value;
+                let th_j = walls[j].0.thickness.value;
+                let snap_limit = (0.65 * (th_i + th_j) + 0.15)
+                    .max(0.25 + 0.5 * th_i.max(th_j) + 0.15 * th_i.min(th_j));
 
                 let mut nli = li;
                 let mut changed_i = false;
@@ -2749,5 +2809,144 @@ mod tests {
             .find(|e| e.entity_id == "TW")
             .expect("thin wall");
         assert!((tw_meta.bbox.max[1] - tw_meta.bbox.min[1] - 0.07).abs() < 0.005);
+    }
+
+    #[test]
+    fn backwards_wc_flips_180_and_proper_wc_stays_untouched() {
+        let mut doc = super::CanonicalDocument::new(crate::document::Units::M);
+        doc.building.storeys.insert(
+            "F0".into(),
+            super::Storey {
+                id: "F0".into(),
+                name: super::BilingualText::new("קרקע", "Ground"),
+                order: 0,
+                elevation: super::Val::from_drawing(0.0),
+                floor_to_floor: super::Val::from_default(3.0),
+                plan_transform: super::Transform2::identity(),
+                heights_confirmed: false,
+            },
+        );
+
+        // Room enclosure: north wall centerline at y = 9.35 (0.20 m thick -> inner face y = 9.25),
+        // south wall centerline at y = 7.70 (0.20 m thick), west at x = 8.00, east at x = 10.50.
+        let mut add_wall = |id: &str, x0: f64, y0: f64, x1: f64, y1: f64| {
+            doc.building.walls.insert(
+                id.into(),
+                super::Wall {
+                    id: id.into(),
+                    label: id.into(),
+                    storey: "F0".into(),
+                    axis: vec![super::Curve2::Line(super::Line2::new(
+                        super::Point2::new(x0, y0),
+                        super::Point2::new(x1, y1),
+                    ))],
+                    thickness: super::Val::from_drawing(0.20),
+                    base: super::Val::from_drawing(0.0),
+                    height: super::Val::from_default(2.7),
+                    exterior: super::Val::from_drawing(true),
+                    role: super::Val::from_drawing(super::WallRole::Partition),
+                    joins: vec![],
+                    refs: vec![],
+                    lock: None,
+                },
+            );
+        };
+        add_wall("WN", 8.0, 9.35, 10.5, 9.35);
+        add_wall("WS", 8.0, 7.70, 10.5, 7.70);
+        add_wall("WW", 8.0, 7.70, 8.0, 9.35);
+        add_wall("WE", 10.5, 7.70, 10.5, 9.35);
+
+        // Backwards WC: rot=0 puts bowl (+Y) 0.185 m from north wall centerline, cistern (-Y) faces south open space.
+        doc.building.fixtures.insert(
+            "WC_BACK".into(),
+            super::Fixture {
+                id: "WC_BACK".into(),
+                label: "WC_BACK".into(),
+                storey: "F0".into(),
+                kind: "wc".into(),
+                room: None,
+                position: super::Point2::new(9.09, 8.825),
+                rotation_deg: 0.0,
+                width_m: 0.40,
+                depth_m: 0.68,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        // Properly oriented WC: rot=180 puts cistern at north wall, bowl facing south open space.
+        doc.building.fixtures.insert(
+            "WC_OK".into(),
+            super::Fixture {
+                id: "WC_OK".into(),
+                label: "WC_OK".into(),
+                storey: "F0".into(),
+                kind: "wc".into(),
+                room: None,
+                position: super::Point2::new(9.90, 8.825),
+                rotation_deg: 180.0,
+                width_m: 0.40,
+                depth_m: 0.68,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+
+        super::orient_fixtures_against_walls(&mut doc, "F0");
+        assert!(
+            (doc.building.fixtures["WC_BACK"].rotation_deg - 180.0).abs() < 1.0e-6,
+            "expected backwards WC to flip 180°, got {}",
+            doc.building.fixtures["WC_BACK"].rotation_deg
+        );
+        assert!(
+            (doc.building.fixtures["WC_OK"].rotation_deg - 180.0).abs() < 1.0e-6,
+            "expected properly oriented WC to stay at 180°, got {}",
+            doc.building.fixtures["WC_OK"].rotation_deg
+        );
+        // Idempotent on second pass.
+        super::orient_fixtures_against_walls(&mut doc, "F0");
+        assert!((doc.building.fixtures["WC_BACK"].rotation_deg - 180.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn heal_wall_corners_closes_thin_wall_25cm_slit_and_small_collinear_gap() {
+        let mk = |id: &str, x0: f64, y0: f64, x1: f64, y1: f64| {
+            (
+                super::Wall {
+                    id: id.into(),
+                    label: id.into(),
+                    storey: "F0".into(),
+                    axis: vec![super::Curve2::Line(super::Line2::new(
+                        super::Point2::new(x0, y0),
+                        super::Point2::new(x1, y1),
+                    ))],
+                    thickness: super::Val::from_drawing(0.10),
+                    base: super::Val::from_drawing(0.0),
+                    height: super::Val::from_default(2.7),
+                    exterior: super::Val::from_drawing(false),
+                    role: super::Val::from_drawing(super::WallRole::Partition),
+                    joins: vec![],
+                    refs: vec![],
+                    lock: None,
+                },
+                "WALL".to_string(),
+            )
+        };
+
+        // Thin 0.10 m vertical wall leaves 0.30 m centerline gap (0.235 m edge gap) from horizontal wall.
+        let mut corner_walls = vec![mk("WH", 0.0, 0.0, 4.0, 0.0), mk("WV", 2.0, 0.30, 2.0, 3.0)];
+        super::heal_wall_centerline_corners(&mut corner_walls);
+        let wv = corner_walls[1].0.primary_line().unwrap();
+        assert!(
+            wv.start.y.abs() < 1.0e-4,
+            "expected T-junction slit closed to y=0, got y={}",
+            wv.start.y
+        );
+
+        // Collinear 0.20 m gap on same layer with matching thickness merges into one wall.
+        let mut col_walls = vec![mk("C1", 0.0, 0.0, 2.0, 0.0), mk("C2", 2.20, 0.0, 4.0, 0.0)];
+        super::bridge_collinear_wall_gaps(&mut col_walls);
+        assert_eq!(col_walls.len(), 1);
+        let merged = col_walls[0].0.primary_line().unwrap();
+        assert!((merged.start.x - 0.0).abs() < 1.0e-4 && (merged.end.x - 4.0).abs() < 1.0e-4);
     }
 }
