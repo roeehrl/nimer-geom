@@ -973,7 +973,7 @@ pub fn classify_room_name_and_fixtures(
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok == "wc");
     let is_roof = low
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !(c.is_ascii_alphanumeric() || ('\u{05D0}'..='\u{05EA}').contains(&c)))
         .any(|tok| matches!(tok, "גג" | "לגג" | "בגג" | "הגג"));
 
     // Functional room nouns always take precedence over person qualifiers (הורים/ילדים/אורחים).
