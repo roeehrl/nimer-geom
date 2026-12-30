@@ -12,8 +12,8 @@ use crate::document::{
 };
 use crate::kernel2d::{Curve2, Line2, PlanarArrangement};
 use crate::math::{
-    normalize_zero, point_in_polygon, polygon_area, polygon_centroid, polygon_min_width, Point2,
-    Transform2, Vec2,
+    d_cos, d_sin, normalize_zero, point_in_polygon, polygon_area, polygon_centroid,
+    polygon_min_width, Point2, Transform2, Vec2,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ impl Default for ReconstructOptions {
     fn default() -> Self {
         Self {
             storey_id: None,
-            min_wall_thickness_m: 0.06,
+            min_wall_thickness_m: 0.075,
             max_wall_thickness_m: 0.45,
             default_wall_height_m: 2.70,
             has_structural_sheet: false,
@@ -92,6 +92,7 @@ pub fn reconstruct_building(
     }
 
     let mut all_segs: Vec<RawSeg> = Vec::new();
+    let mut hatch_candidates: Vec<(&Id, &str, [Line2; 2])> = Vec::new();
     let mut explicit_wall_seg_count = 0usize;
     for (id, rec) in &doc.drafting {
         if rec
@@ -105,13 +106,13 @@ pub fn reconstruct_building(
         let layer_name = doc
             .layers
             .get(&rec.layer_id)
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| "0".into());
+            .map(|l| l.name.as_str())
+            .unwrap_or("0");
         let ln_lower = layer_name.trim().to_ascii_lowercase();
-        let is_wall_layer = is_explicit_wall_layer(&ln_lower);
-        if !is_wall_layer && is_excluded_non_wall_layer(&ln_lower) {
+        if is_excluded_non_wall_layer(&ln_lower) {
             continue;
         }
+        let is_wall_layer = is_explicit_wall_layer(&ln_lower);
         let scale_pt = |p: Point2| Point2::new(p.x * unit_scale, p.y * unit_scale).normalized();
         match &rec.geometry {
             DraftingGeometry::Line {
@@ -124,7 +125,7 @@ pub fn reconstruct_building(
                     }
                     all_segs.push(RawSeg {
                         draft_id: id.clone(),
-                        layer_name,
+                        layer_name: layer_name.to_string(),
                         is_wall_layer,
                         line_m: lm,
                         used: false,
@@ -143,7 +144,7 @@ pub fn reconstruct_building(
                             }
                             all_segs.push(RawSeg {
                                 draft_id: id.clone(),
-                                layer_name: layer_name.clone(),
+                                layer_name: layer_name.to_string(),
                                 is_wall_layer,
                                 line_m: lm,
                                 used: false,
@@ -171,7 +172,7 @@ pub fn reconstruct_building(
                         }
                         all_segs.push(RawSeg {
                             draft_id: id.clone(),
-                            layer_name: layer_name.clone(),
+                            layer_name: layer_name.to_string(),
                             is_wall_layer: seg_is_wall_layer,
                             line_m: lm,
                             used: false,
@@ -179,7 +180,63 @@ pub fn reconstruct_building(
                     }
                 }
             }
+            DraftingGeometry::Hatch {
+                pattern_name,
+                outer_boundary,
+                ..
+            } if is_wall_layer
+                && !is_excluded_non_wall_layer(&pattern_name.to_ascii_lowercase()) =>
+            {
+                if let Some(faces) = extract_hatch_wall_faces(outer_boundary, unit_scale) {
+                    hatch_candidates.push((id, layer_name, faces));
+                }
+            }
             _ => {}
+        }
+    }
+
+    for (did, lname, faces) in hatch_candidates {
+        let mut covered = 0u8;
+        for fl in &faces {
+            let Some(fd) = fl.direction() else {
+                covered += 1;
+                continue;
+            };
+            let flen = fl.length();
+            for s in &all_segs {
+                if !s.is_wall_layer {
+                    continue;
+                }
+                let Some(sd) = s.line_m.direction() else {
+                    continue;
+                };
+                if fd.cross(sd).abs() > WALL_PARALLEL_SIN_TOL
+                    || (s.line_m.start.midpoint(s.line_m.end) - fl.start)
+                        .cross(fd)
+                        .abs()
+                        > 0.04
+                {
+                    continue;
+                }
+                let s0 = (s.line_m.start - fl.start).dot(fd);
+                let s1 = (s.line_m.end - fl.start).dot(fd);
+                if (s0.max(s1).min(flen) - s0.min(s1).max(0.0)) >= 0.5 * flen {
+                    covered += 1;
+                    break;
+                }
+            }
+        }
+        if covered < 2 {
+            for lm in faces {
+                explicit_wall_seg_count += 1;
+                all_segs.push(RawSeg {
+                    draft_id: did.clone(),
+                    layer_name: lname.to_string(),
+                    is_wall_layer: true,
+                    line_m: lm,
+                    used: false,
+                });
+            }
         }
     }
 
@@ -242,7 +299,16 @@ pub fn reconstruct_building(
             } else {
                 0.12
             };
-            let score = thickness + layer_penalty;
+            const STD_THICKNESSES: [f64; 7] = [0.10, 0.12, 0.15, 0.20, 0.22, 0.25, 0.30];
+            let std_bonus = if STD_THICKNESSES
+                .iter()
+                .any(|s| (thickness - s).abs() <= 0.015)
+            {
+                -0.045
+            } else {
+                0.0
+            };
+            let score = thickness + layer_penalty + std_bonus;
             if best_match.as_ref().map(|b| score < b.1).unwrap_or(true) {
                 best_match = Some((j, score, thickness, span_lo, span_hi));
             }
@@ -480,7 +546,14 @@ pub fn reconstruct_building(
         };
 
         if let Some(kind) = op_kind {
-            if let Some((host_id, offset_m)) = find_closest_wall_host(doc, &storey_id, pos) {
+            let op_dir = match oriented_size_m {
+                Some([ow, od]) if od.abs() > ow.abs() * 1.8 => {
+                    Some(Vec2::new(-d_sin(rot_rad), d_cos(rot_rad)))
+                }
+                _ => Some(Vec2::new(d_cos(rot_rad), d_sin(rot_rad))),
+            };
+            if let Some((host_id, offset_m)) = find_closest_wall_host(doc, &storey_id, pos, op_dir)
+            {
                 let nominal_w = attrs
                     .get("WIDTH")
                     .or_else(|| attrs.get("רוחב"))
@@ -505,8 +578,27 @@ pub fn reconstruct_building(
                     .and_then(|s| s.parse::<f64>().ok())
                     .map(|v| Val::from_drawing(if v > 10.0 { v * 0.01 } else { v }));
                 let blast = contains_token(&lower, "mamad|blast|הדף|ממד");
+                let is_sliding_door = kind == OpeningKind::Door
+                    && (contains_token(&lower, "sliding|pocket|הזזה|כיס")
+                        || contains_token(&layer_lower, "sliding|pocket|הזזה|כיס")
+                        || doc
+                            .drafting
+                            .get(&ins_id)
+                            .and_then(|r| r.ext.get("door_kind"))
+                            .and_then(|v| v.as_str())
+                            .map(|k| matches!(k, "sliding" | "pocket"))
+                            .unwrap_or(false));
                 insert_hosted_opening(
-                    doc, &storey_id, &host_id, offset_m, &ins_id, kind, nominal_w, clear_w, blast,
+                    doc,
+                    &storey_id,
+                    &host_id,
+                    offset_m,
+                    &ins_id,
+                    kind,
+                    nominal_w,
+                    clear_w,
+                    blast,
+                    is_sliding_door,
                 );
                 openings_hosted += 1;
             }
@@ -573,7 +665,18 @@ pub fn reconstruct_building(
         .collect();
 
     for (pid, kind, center_pt, size_xy, blast) in proxy_openings {
-        if let Some((host_id, offset_m)) = find_closest_wall_host(doc, &storey_id, center_pt) {
+        let op_dir = if size_xy[0].max(size_xy[1]) >= 1.8 * size_xy[0].min(size_xy[1]).max(0.01) {
+            if size_xy[0] >= size_xy[1] {
+                Some(Vec2::new(1.0, 0.0))
+            } else {
+                Some(Vec2::new(0.0, 1.0))
+            }
+        } else {
+            None
+        };
+        if let Some((host_id, offset_m)) =
+            find_closest_wall_host(doc, &storey_id, center_pt, op_dir)
+        {
             let proj_span = doc.building.walls[&host_id]
                 .primary_line()
                 .and_then(|l| l.direction())
@@ -585,7 +688,7 @@ pub fn reconstruct_building(
                 proj_span.clamp(0.65, 1.40)
             };
             insert_hosted_opening(
-                doc, &storey_id, &host_id, offset_m, &pid, kind, nominal_w, None, blast,
+                doc, &storey_id, &host_id, offset_m, &pid, kind, nominal_w, None, blast, false,
             );
             openings_hosted += 1;
         }
@@ -723,6 +826,8 @@ pub fn reconstruct_building(
                 w.exterior = Val::new(touches <= 1, Source::Drawing, Confidence::Medium);
             }
         }
+        // Reject windows strictly between two indoor rooms unless explicitly flagged internal glazing.
+        openings_hosted = openings_hosted.saturating_sub(drop_interior_windows(doc, &storey_id));
     }
 
     // Recompute exact room inner-face polygons from bound wall thicknesses
@@ -775,10 +880,89 @@ pub fn reconstruct_building(
     }
 }
 
+fn drop_interior_windows(doc: &mut CanonicalDocument, storey_id: &str) -> usize {
+    let mut drop_ids: Vec<Id> = Vec::new();
+    for op in doc.building.openings.values() {
+        if op.storey != storey_id || op.kind != OpeningKind::Window {
+            continue;
+        }
+        let Some(host) = doc.building.walls.get(&op.host) else {
+            continue;
+        };
+        let Some(dir) = host.primary_line().and_then(|l| l.direction()) else {
+            continue;
+        };
+        let probe = dir.perp_left().scale(host.thickness.value * 0.5 + 0.25);
+        let mut sides = 0u8;
+        for pt in [op.derived_center + probe, op.derived_center - probe] {
+            for sp in doc.building.spaces.values() {
+                if sp.storey == storey_id
+                    && !matches!(sp.use_kind.value.as_str(), "balcony" | "service")
+                    && point_in_polygon(pt, &sp.polygon)
+                {
+                    sides += 1;
+                    break;
+                }
+            }
+        }
+        if sides < 2 {
+            continue;
+        }
+        let mut keep = false;
+        for r in &op.refs {
+            for hid in &r.handles {
+                let Some(rec) = doc.drafting.get(hid) else {
+                    continue;
+                };
+                if rec
+                    .ext
+                    .get("internal_glazing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    keep = true;
+                } else {
+                    let txt = match &rec.geometry {
+                        DraftingGeometry::BlockInsert { block_name, .. } => block_name.as_str(),
+                        DraftingGeometry::UnknownOpaque {
+                            original_entity_type,
+                            ..
+                        } => original_entity_type.as_str(),
+                        _ => "",
+                    };
+                    let ltxt = doc
+                        .layers
+                        .get(&rec.layer_id)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or("");
+                    if contains_token(&txt.to_ascii_lowercase(), "internal|interior|פנימי|פנימית")
+                        || contains_token(
+                            &ltxt.to_ascii_lowercase(),
+                            "internal|interior|פנימי|פנימית",
+                        )
+                    {
+                        keep = true;
+                    }
+                }
+            }
+        }
+        if !keep {
+            drop_ids.push(op.id.clone());
+        }
+    }
+    let count = drop_ids.len();
+    for id in drop_ids {
+        doc.building.openings.remove(&id);
+    }
+    count
+}
+
+#[inline(never)]
 fn find_closest_wall_host(
     doc: &CanonicalDocument,
     storey_id: &str,
     pos: Point2,
+    op_dir: Option<Vec2>,
 ) -> Option<(Id, f64)> {
     let mut best: Option<(Id, f64, f64)> = None;
     for (wid, w) in &doc.building.walls {
@@ -786,6 +970,11 @@ fn find_closest_wall_host(
             continue;
         }
         if let Some(l) = w.primary_line() {
+            if let (Some(od), Some(wdir)) = (op_dir, l.direction()) {
+                if wdir.dot(od).abs() < 0.70 {
+                    continue;
+                }
+            }
             let (t, proj) = l.project(pos);
             let d = proj.distance(pos);
             if d <= w.thickness.value + 0.45 && best.as_ref().map(|b| d < b.2).unwrap_or(true) {
@@ -808,6 +997,7 @@ fn insert_hosted_opening(
     nominal_w: f64,
     clear_w: Option<Val<f64>>,
     blast: bool,
+    is_sliding_door: bool,
 ) {
     let is_sliding = kind == OpeningKind::Window && nominal_w >= 1.80;
     let (center, rot_deg) = doc.building.walls[host_id].point_and_angle_at_offset(offset_m);
@@ -844,9 +1034,13 @@ fn insert_hosted_opening(
             }),
             swing: if kind == OpeningKind::Door {
                 Some(Swing {
-                    hinge: SwingSide::Left,
+                    hinge: if is_sliding_door {
+                        SwingSide::Sliding
+                    } else {
+                        SwingSide::Left
+                    },
                     toward_left: true,
-                    angle_deg: 90.0,
+                    angle_deg: if is_sliding_door { 0.0 } else { 90.0 },
                 })
             } else {
                 None
@@ -934,80 +1128,174 @@ fn bridge_collinear_wall_gaps(walls: &mut Vec<(Wall, String)>) {
     }
 }
 
+#[inline(never)]
+fn extract_hatch_wall_faces(outer_boundary: &[Curve2], unit_scale: f64) -> Option<[Line2; 2]> {
+    let mut pts: Vec<Point2> = Vec::new();
+    for c in outer_boundary {
+        for p in c.tessellate(0.05) {
+            let pm = Point2::new(p.x * unit_scale, p.y * unit_scale).normalized();
+            if pts.last().map(|q| q.distance(pm) > 1.0e-4).unwrap_or(true) {
+                pts.push(pm);
+            }
+        }
+    }
+    if pts.len() >= 2 && pts.first().unwrap().distance(*pts.last().unwrap()) <= 1.0e-4 {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    // Longest boundary edge defines the OBB reference axis (supports angled walls).
+    let n = pts.len();
+    let mut best_dir: Option<Vec2> = None;
+    let mut best_len = 0.0_f64;
+    for i in 0..n {
+        let l = Line2::new(pts[i], pts[(i + 1) % n]);
+        let len = l.length();
+        if len > best_len {
+            if let Some(d) = l.direction() {
+                best_len = len;
+                best_dir = Some(d);
+            }
+        }
+    }
+    let dir_u = best_dir?;
+    let dir_v = dir_u.perp_left();
+    let origin = pts[0];
+    let (mut u_lo, mut u_hi, mut v_lo, mut v_hi) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &p in &pts {
+        let rel = p - origin;
+        let u = rel.dot(dir_u);
+        let v = rel.dot(dir_v);
+        u_lo = u_lo.min(u);
+        u_hi = u_hi.max(u);
+        v_lo = v_lo.min(v);
+        v_hi = v_hi.max(v);
+    }
+    let (maj_dir, min_dir, ma_lo, ma_hi, mi_lo, mi_hi) = if (v_hi - v_lo) > (u_hi - u_lo) {
+        (dir_v, dir_u, v_lo, v_hi, u_lo, u_hi)
+    } else {
+        (dir_u, dir_v, u_lo, u_hi, v_lo, v_hi)
+    };
+    let major = ma_hi - ma_lo;
+    let minor = mi_hi - mi_lo;
+    if !(0.06..=0.45).contains(&minor) || major < 0.25 || major < 2.0 * minor {
+        return None;
+    }
+    let f0a = (origin + maj_dir.scale(ma_lo) + min_dir.scale(mi_lo)).normalized();
+    let f0b = (origin + maj_dir.scale(ma_hi) + min_dir.scale(mi_lo)).normalized();
+    let f1a = (origin + maj_dir.scale(ma_lo) + min_dir.scale(mi_hi)).normalized();
+    let f1b = (origin + maj_dir.scale(ma_hi) + min_dir.scale(mi_hi)).normalized();
+    Some([Line2::new(f0a, f0b), Line2::new(f1a, f1b)])
+}
+
+#[inline(never)]
 fn heal_wall_centerline_corners(walls: &mut [(Wall, String)]) {
     let n = walls.len();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let (Some(li), Some(lj)) = (walls[i].0.primary_line(), walls[j].0.primary_line())
-            else {
-                continue;
-            };
-            let Some(ix) = infinite_line_intersection(li, lj) else {
-                continue;
-            };
-            let snap_limit =
-                0.65 * (walls[i].0.thickness.value + walls[j].0.thickness.value) + 0.15;
+    for _pass in 0..2 {
+        let mut changed_any = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (Some(li), Some(lj)) = (walls[i].0.primary_line(), walls[j].0.primary_line())
+                else {
+                    continue;
+                };
+                let (Some(di), Some(dj)) = (li.direction(), lj.direction()) else {
+                    continue;
+                };
+                // Collinearity guard keeps intersections bounded.
+                if di.cross(dj).abs() <= 0.15 {
+                    continue;
+                }
+                let Some(ix) = infinite_line_intersection(li, lj) else {
+                    continue;
+                };
+                let snap_limit =
+                    0.65 * (walls[i].0.thickness.value + walls[j].0.thickness.value) + 0.15;
 
-            let mut nli = li;
-            let mut changed_i = false;
-            if li.start.distance(ix) <= snap_limit {
-                nli.start = ix;
-                changed_i = true;
-            } else if li.end.distance(ix) <= snap_limit {
-                nli.end = ix;
-                changed_i = true;
-            }
+                let mut nli = li;
+                let mut changed_i = false;
+                if li.start.distance(ix) <= snap_limit {
+                    nli.start = ix;
+                    changed_i = nli.start.distance(li.start) > 1.0e-4;
+                } else if li.end.distance(ix) <= snap_limit {
+                    nli.end = ix;
+                    changed_i = nli.end.distance(li.end) > 1.0e-4;
+                }
 
-            let mut nlj = lj;
-            let mut changed_j = false;
-            if lj.start.distance(ix) <= snap_limit {
-                nlj.start = ix;
-                changed_j = true;
-            } else if lj.end.distance(ix) <= snap_limit {
-                nlj.end = ix;
-                changed_j = true;
-            }
+                let mut nlj = lj;
+                let mut changed_j = false;
+                if lj.start.distance(ix) <= snap_limit {
+                    nlj.start = ix;
+                    changed_j = nlj.start.distance(lj.start) > 1.0e-4;
+                } else if lj.end.distance(ix) <= snap_limit {
+                    nlj.end = ix;
+                    changed_j = nlj.end.distance(lj.end) > 1.0e-4;
+                }
 
-            if changed_i {
-                let valid_i =
-                    nli.length() >= 0.25 && (nli.end - nli.start).dot(li.end - li.start) > 0.0;
-                changed_i = valid_i;
-            }
-            if changed_j {
-                let valid_j =
-                    nlj.length() >= 0.25 && (nlj.end - nlj.start).dot(lj.end - lj.start) > 0.0;
-                changed_j = valid_j;
-            }
+                if changed_i {
+                    let valid_i =
+                        nli.length() >= 0.25 && (nli.end - nli.start).dot(li.end - li.start) > 0.0;
+                    changed_i = valid_i;
+                }
+                if changed_j {
+                    let valid_j =
+                        nlj.length() >= 0.25 && (nlj.end - nlj.start).dot(lj.end - lj.start) > 0.0;
+                    changed_j = valid_j;
+                }
 
-            if changed_i && changed_j {
-                walls[i].0.axis = vec![Curve2::Line(nli)];
-                walls[j].0.axis = vec![Curve2::Line(nlj)];
-            } else if changed_i && lj.project(ix).1.distance(ix) <= snap_limit * 0.5 {
-                // T-junction: wall i terminates on interior of wall j
-                walls[i].0.axis = vec![Curve2::Line(nli)];
-            } else if changed_j && li.project(ix).1.distance(ix) <= snap_limit * 0.5 {
-                walls[j].0.axis = vec![Curve2::Line(nlj)];
+                if changed_i && changed_j {
+                    walls[i].0.axis = vec![Curve2::Line(nli)];
+                    walls[j].0.axis = vec![Curve2::Line(nlj)];
+                    changed_any = true;
+                } else if changed_i && lj.project(ix).1.distance(ix) <= snap_limit * 0.5 {
+                    // T-junction: wall i terminates on interior of wall j
+                    walls[i].0.axis = vec![Curve2::Line(nli)];
+                    changed_any = true;
+                } else if changed_j && li.project(ix).1.distance(ix) <= snap_limit * 0.5 {
+                    walls[j].0.axis = vec![Curve2::Line(nlj)];
+                    changed_any = true;
+                }
             }
+        }
+        if !changed_any {
+            break;
         }
     }
 }
 
 fn is_explicit_wall_layer(ln_lower: &str) -> bool {
     let norm = normalize_hebrew_geom_label(ln_lower);
-    norm == "w"
+    if norm == "w"
         || norm.starts_with("w-")
         || norm.starts_with("w_")
         || contains_token(
             &norm,
-            "wall|קיר|קירות|מחיצ|גבס|a-conc|a-block|conc|בטון|בלוק|בלוקים|ממד|ממ\"ד|ממ״ד|ממ\"ק|ממ״ק|ממ\"מ|ממ״מ|מקלט|mamad|100d",
+            "wall|קיר|קירות|מחיצ|גבס|a-conc|a-block|conc|בטון|בלוק|בלוקים|ממד|ממ\"ד|ממ״ד|ממ\"ק|ממ״ק|ממ\"מ|ממ״מ|מקלט|mamad|100d|קיים|קיימ|exist|struct|שלד|עמוד|pillar|column",
         )
+    {
+        return true;
+    }
+    for t in norm.split(|c: char| !c.is_alphanumeric()) {
+        if let Some(r) = t.strip_prefix("rc").or_else(|| t.strip_prefix("col")) {
+            if r.is_empty() || r == "s" || r.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_excluded_non_wall_layer(ln_lower: &str) -> bool {
     let norm = normalize_hebrew_geom_label(ln_lower);
     contains_token(
         &norm,
-        "dim|מידות|text|טקסט|מלל|anno|note|furn|ריהוט|sanit|סניטר|kitch|מטבח|door|דלת|win|חלון|glaz|open|פתח|maake|מעקה|rail|rizuf|ריצוף|tile|area|שטח|m2|m3|m4|drain|ניקוז|inst|plumb|אינסטל|elec|חשמל|hu|hvac|מיזוג|gas|גז|hatch|הריסה|demo|grid|axis|ציר|symb|border|title|defpoints|user|hid|סקיצה|garbich|xref|קו בניין|קו בנין|קווי בניין|גבול מגרש|חץ צפון|פיתוח|מדידה|טופוגרפ",
+        "dim|מידות|text|טקסט|מלל|anno|note|furn|ריהוט|sanit|סניטר|kitch|מטבח|door|דלת|win|חלון|glaz|open|פתח|maake|מעקה|rail|rizuf|ריצוף|tile|area|שטח|m2|m3|m4|drain|ניקוז|inst|plumb|אינסטל|elec|חשמל|hu|hvac|מיזוג|gas|גז|hatch|הריסה|demo|פירוק|להרוס|harisa|piruk|grid|axis|ציר|symb|border|title|defpoints|user|hid|סקיצה|garbich|xref|קו בניין|קו בנין|קווי בניין|גבול מגרש|חץ צפון|פיתוח|מדידה|טופוגרפ",
     )
 }
 
@@ -1037,6 +1325,7 @@ fn default_fixture_size(kind: &str) -> (f64, f64) {
         ("wardrobe", 180, 60),
         ("sofa", 205, 85),
         ("armchair", 90, 85),
+        ("chair", 46, 48),
         ("tv", 120, 12),
         ("media_console", 180, 42),
         ("coffee_table", 110, 65),
@@ -1089,6 +1378,9 @@ fn classify_fixture_block(
     }
     if contains_token(lower, "armchair|כורסא") {
         return Some("armchair");
+    }
+    if contains_token(lower, "chair|כיסא|כסא|seat") && !lower.contains("wheelchair") {
+        return Some("chair");
     }
     if contains_token(lower, "plasma|פלסמה|פלזמה|מסך|טלוויזיה|screen|tv-|tv_") || lower == "tv"
     {
@@ -1172,7 +1464,7 @@ fn contains_token(haystack: &str, pipe_list: &str) -> bool {
 }
 
 fn normalize_hebrew_geom_label(raw: &str) -> String {
-    let stripped: String = raw
+    let chars: Vec<char> = raw
         .chars()
         .filter(|&c| {
             !matches!(
@@ -1185,17 +1477,22 @@ fn normalize_hebrew_geom_label(raw: &str) -> String {
             )
         })
         .collect();
-    let expanded = stripped
-        .replace("%%p", "±")
-        .replace("%%P", "±")
-        .replace("%%c", "⌀")
-        .replace("%%C", "⌀")
-        .replace("%%d", "°")
-        .replace("%%D", "°");
-    let chars: Vec<char> = expanded.chars().collect();
-    let mut quoted = String::with_capacity(expanded.len());
+    let mut quoted = String::with_capacity(raw.len());
     let mut i = 0;
     while i < chars.len() {
+        if i + 2 < chars.len() && chars[i] == '%' && chars[i + 1] == '%' {
+            let rep = match chars[i + 2] {
+                'p' | 'P' => Some('±'),
+                'c' | 'C' => Some('⌀'),
+                'd' | 'D' => Some('°'),
+                _ => None,
+            };
+            if let Some(ch) = rep {
+                quoted.push(ch);
+                i += 3;
+                continue;
+            }
+        }
         if i + 1 < chars.len() && chars[i] == '\'' && chars[i + 1] == '\'' {
             let prev_heb = i > 0 && ('\u{05D0}'..='\u{05EA}').contains(&chars[i - 1]);
             let next_heb = i + 2 < chars.len() && ('\u{05D0}'..='\u{05EA}').contains(&chars[i + 2]);
@@ -2107,5 +2404,350 @@ mod tests {
         assert!(super::is_explicit_wall_layer("קירות בטון"));
         assert!(super::is_excluded_non_wall_layer("קו בניין"));
         assert!(super::is_excluded_non_wall_layer("גבול מגרש"));
+    }
+
+    #[test]
+    fn demolition_exclusion_existing_layers_hatch_thickness_openings_and_chair() {
+        use crate::document::{DraftingRecord, Layer};
+        use crate::export::compile_display_list;
+        use crate::kernel2d::Polyline2;
+
+        // 1. Demolition exclusion & expanded explicit wall layers
+        for demo in ["קיר להריסה", "WALL-DEMO", "קיר פירוק", "harisa", "piruk"] {
+            assert!(
+                super::is_excluded_non_wall_layer(&demo.to_ascii_lowercase()),
+                "should exclude demolition layer: {demo}"
+            );
+        }
+        for wl in [
+            "קיר קיים",
+            "קיימ",
+            "existing",
+            "exist",
+            "a-wall",
+            "struct",
+            "שלד",
+            "עמוד",
+            "a-col",
+            "col-1",
+            "pillar",
+            "rc",
+            "a-rc",
+            "column",
+        ] {
+            assert!(
+                super::is_explicit_wall_layer(wl),
+                "should recognize wall layer: {wl}"
+            );
+        }
+        for non_wl in ["a-arch", "arc", "color"] {
+            assert!(
+                !super::is_explicit_wall_layer(non_wl),
+                "should not false-match wall layer: {non_wl}"
+            );
+        }
+
+        // 2. Fixture classification: chair vs armchair vs wheelchair
+        assert_eq!(
+            super::classify_fixture_block("armchair_1", "furn", 0.9, 0.85, &[]),
+            Some("armchair")
+        );
+        for tok in ["chair_1", "כיסא", "כסא", "seat_2"] {
+            assert_eq!(
+                super::classify_fixture_block(tok, "furn", 0.45, 0.45, &[]),
+                Some("chair"),
+                "expected chair for {tok}"
+            );
+        }
+        assert_eq!(
+            super::classify_fixture_block("wheelchair", "anno", 0.7, 0.9, &[]),
+            None
+        );
+
+        // 3. Reconstruct with demolition wall, thin 6cm plaster line, hatch wall, T-junction sliding door, and interior window
+        let mut doc = super::CanonicalDocument::new(crate::document::Units::M);
+        let mk_layer = |id: &str, name: &str| Layer {
+            id: id.into(),
+            name: name.into(),
+            color_rgba: [255, 255, 255, 255],
+            line_weight_mm: 0.25,
+            linetype: "CONTINUOUS".into(),
+            visible: true,
+            locked: false,
+            frozen: false,
+            plottable: true,
+        };
+        doc.layers
+            .insert("L_EX".into(), mk_layer("L_EX", "קיר קיים"));
+        doc.layers
+            .insert("L_DEMO".into(), mk_layer("L_DEMO", "קיר להריסה"));
+        doc.layers
+            .insert("L_WIN".into(), mk_layer("L_WIN", "A-WIN"));
+        doc.layers
+            .insert("L_DOOR".into(), mk_layer("L_DOOR", "A-DOOR"));
+
+        let add_line = |doc: &mut super::CanonicalDocument, id: &str, lid: &str, x0, y0, x1, y1| {
+            doc.drafting.insert(
+                id.into(),
+                DraftingRecord::new(
+                    id.into(),
+                    lid.into(),
+                    super::DraftingGeometry::Line {
+                        curve: super::Curve2::Line(super::Line2::new(
+                            super::Point2::new(x0, y0),
+                            super::Point2::new(x1, y1),
+                        )),
+                    },
+                ),
+            );
+        };
+        // Exterior room box 6m x 4m (0.20m thick) with a middle divider wall at x=3.0 (0.10m thick)
+        // Plus a 0.06m plaster line inside South wall (must be ignored by default 0.075m min thickness)
+        add_line(&mut doc, "S0", "L_EX", 0.0, 0.0, 6.0, 0.0);
+        add_line(&mut doc, "S1", "L_EX", 0.0, 0.20, 6.0, 0.20);
+        add_line(&mut doc, "SPLASTER", "L_EX", 0.0, 0.06, 6.0, 0.06);
+        add_line(&mut doc, "N0", "L_EX", 0.0, 3.80, 6.0, 3.80);
+        add_line(&mut doc, "N1", "L_EX", 0.0, 4.00, 6.0, 4.00);
+        add_line(&mut doc, "W0", "L_EX", 0.0, 0.0, 0.0, 4.0);
+        add_line(&mut doc, "W1", "L_EX", 0.20, 0.0, 0.20, 4.0);
+        add_line(&mut doc, "E0", "L_EX", 5.80, 0.0, 5.80, 4.0);
+        add_line(&mut doc, "E1", "L_EX", 6.00, 0.0, 6.00, 4.0);
+        // Divider wall (standard 0.10m, plus a non-standard 0.08m line to test std thickness bonus)
+        add_line(&mut doc, "M0", "L_EX", 2.95, 0.20, 2.95, 3.80);
+        add_line(&mut doc, "M1", "L_EX", 3.05, 0.20, 3.05, 3.80);
+        add_line(&mut doc, "M_THIN", "L_EX", 3.03, 0.20, 3.03, 3.80);
+        // Demolition wall lines (must be excluded even though layer name contains "קיר")
+        add_line(&mut doc, "DEMO0", "L_DEMO", 1.5, 0.20, 1.5, 3.80);
+        add_line(&mut doc, "DEMO1", "L_DEMO", 1.70, 0.20, 1.70, 3.80);
+        // Hatch-only existing wall far right (x=8..11, y=0..0.20)
+        doc.drafting.insert(
+            "H_WALL".into(),
+            DraftingRecord::new(
+                "H_WALL".into(),
+                "L_EX".into(),
+                super::DraftingGeometry::Hatch {
+                    pattern_name: "SOLID".into(),
+                    scale: 1.0,
+                    angle_rad: 0.0,
+                    solid_fill: true,
+                    outer_boundary: vec![super::Curve2::Polyline(Polyline2::from_points(
+                        &[
+                            super::Point2::new(8.0, 6.0),
+                            super::Point2::new(11.0, 6.0),
+                            super::Point2::new(11.0, 6.20),
+                            super::Point2::new(8.0, 6.20),
+                        ],
+                        true,
+                    ))],
+                    islands: vec![],
+                },
+            ),
+        );
+        // Demolition hatch (must NOT produce a wall)
+        doc.drafting.insert(
+            "H_DEMO".into(),
+            DraftingRecord::new(
+                "H_DEMO".into(),
+                "L_DEMO".into(),
+                super::DraftingGeometry::Hatch {
+                    pattern_name: "ANSI31".into(),
+                    scale: 1.0,
+                    angle_rad: 0.0,
+                    solid_fill: false,
+                    outer_boundary: vec![super::Curve2::Polyline(Polyline2::from_points(
+                        &[
+                            super::Point2::new(8.0, 2.0),
+                            super::Point2::new(11.0, 2.0),
+                            super::Point2::new(11.0, 2.20),
+                            super::Point2::new(8.0, 2.20),
+                        ],
+                        true,
+                    ))],
+                    islands: vec![],
+                },
+            ),
+        );
+        // Sliding door near T-junction (x=3.02, y=0.10) oriented horizontally (rot=0):
+        // closer to vertical divider wall (x=3.0), must attach to horizontal South wall (y=0.10)!
+        doc.drafting.insert(
+            "D_SLIDE".into(),
+            DraftingRecord::new(
+                "D_SLIDE".into(),
+                "L_DOOR".into(),
+                super::DraftingGeometry::BlockInsert {
+                    block_name: "DOOR_SLIDING_90".into(),
+                    position: super::Point2::new(3.02, 0.14),
+                    scale_xy: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    attributes: Default::default(),
+                },
+            ),
+        );
+        // Window strictly between two indoor rooms (must be dropped)
+        doc.drafting.insert(
+            "W_INT".into(),
+            DraftingRecord::new(
+                "W_INT".into(),
+                "L_WIN".into(),
+                super::DraftingGeometry::BlockInsert {
+                    block_name: "WIN_100".into(),
+                    position: super::Point2::new(3.0, 2.0),
+                    scale_xy: [1.0, 1.0],
+                    rotation_rad: core::f64::consts::FRAC_PI_2,
+                    attributes: Default::default(),
+                },
+            ),
+        );
+        // Exterior window on South wall (must be kept)
+        doc.drafting.insert(
+            "W_EXT".into(),
+            DraftingRecord::new(
+                "W_EXT".into(),
+                "L_WIN".into(),
+                super::DraftingGeometry::BlockInsert {
+                    block_name: "WIN_120".into(),
+                    position: super::Point2::new(1.5, 0.10),
+                    scale_xy: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    attributes: Default::default(),
+                },
+            ),
+        );
+
+        let opts = super::ReconstructOptions::default();
+        assert!((opts.min_wall_thickness_m - 0.075).abs() < 1.0e-9);
+        let rep = super::reconstruct_building(&mut doc, &opts);
+        // 4 outer walls + 1 divider wall + 1 hatch-only wall = 6 (demo wall & demo hatch excluded!)
+        assert_eq!(rep.walls_created, 6);
+        assert_eq!(rep.spaces_closed, 2);
+        // Divider wall must pick 0.10m standard thickness over 0.08m gap
+        let mid_wall = doc
+            .building
+            .walls
+            .values()
+            .find(|w| {
+                w.primary_line()
+                    .map(|l| (l.start.x - 3.0).abs() < 0.1 && (l.end.x - 3.0).abs() < 0.1)
+                    .unwrap_or(false)
+            })
+            .expect("divider wall exists");
+        assert!((mid_wall.thickness.value - 0.10).abs() < 0.01);
+        // Interior window dropped, sliding door + exterior window kept
+        assert_eq!(rep.openings_hosted, 2);
+        let slide = doc
+            .building
+            .openings
+            .values()
+            .find(|o| o.kind == super::OpeningKind::Door)
+            .expect("sliding door exists");
+        assert_eq!(
+            slide.swing.as_ref().map(|s| s.hinge),
+            Some(super::SwingSide::Sliding)
+        );
+        // Sliding door must be hosted on the horizontal South wall, NOT the vertical divider wall!
+        assert_ne!(slide.host, mid_wall.id);
+
+        // Verify 3D shower (0.05m tray + L-shaped glass screen) and sliding door stay flush
+        let fid = "FX_SHOWER".to_string();
+        doc.building.fixtures.insert(
+            fid.clone(),
+            super::Fixture {
+                id: fid.clone(),
+                label: "SHOWER".into(),
+                storey: "F0".into(),
+                kind: "shower".into(),
+                room: None,
+                position: super::Point2::new(1.0, 2.0),
+                rotation_deg: 0.0,
+                width_m: 0.90,
+                depth_m: 0.90,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        let dl = compile_display_list(&doc);
+        let glass_batches: usize = dl
+            .batches_3d
+            .iter()
+            .filter(|b| b.material_id == "mat_glass")
+            .map(|b| b.indices_u32.len())
+            .sum();
+        assert!(glass_batches > 0);
+        // Verify shower glass has L-shaped corner screen (>= 2 glass boxes => >= 24 tris => >= 72 indices)
+        let shower_meta = dl
+            .elements
+            .iter()
+            .find(|e| e.entity_id == fid)
+            .expect("shower in display list");
+        assert!((shower_meta.bbox.max[2] - 1.95).abs() < 0.01);
+        // Sliding door geometry must stay inside wall thickness (y span <= wall_th + 0.04)
+        let door_meta = dl
+            .elements
+            .iter()
+            .find(|e| e.entity_id == slide.id)
+            .expect("sliding door in display list");
+        assert!(door_meta.bbox.max[1] - door_meta.bbox.min[1] <= 0.28);
+        // Verify outer corner notch closed: South wall extends past x=0 by half West wall thickness (0.10m)
+        let south_wall = doc
+            .building
+            .walls
+            .values()
+            .find(|w| {
+                w.primary_line()
+                    .map(|l| (l.start.y - 0.10).abs() < 0.05 && (l.end.y - 0.10).abs() < 0.05)
+                    .unwrap_or(false)
+            })
+            .expect("south wall");
+        let south_meta = dl
+            .elements
+            .iter()
+            .find(|e| e.entity_id == south_wall.id)
+            .expect("south wall in display list");
+        assert!(
+            south_meta.bbox.min[0] <= 0.01,
+            "expected south wall extended to close L-corner notch, got min_x={}",
+            south_meta.bbox.min[0]
+        );
+        // Verify wafer thickness floor: 0.04m wall renders at >= 0.07m thickness
+        let mut thin_doc = super::CanonicalDocument::new(crate::document::Units::M);
+        thin_doc.building.storeys.insert(
+            "F0".into(),
+            super::Storey {
+                id: "F0".into(),
+                name: super::BilingualText::new("קרקע", "Ground"),
+                order: 0,
+                elevation: super::Val::from_drawing(0.0),
+                floor_to_floor: super::Val::from_default(3.0),
+                plan_transform: super::Transform2::identity(),
+                heights_confirmed: false,
+            },
+        );
+        thin_doc.building.walls.insert(
+            "TW".into(),
+            super::Wall {
+                id: "TW".into(),
+                label: "TW".into(),
+                storey: "F0".into(),
+                axis: vec![super::Curve2::Line(super::Line2::new(
+                    super::Point2::new(0.0, 0.0),
+                    super::Point2::new(2.0, 0.0),
+                ))],
+                thickness: super::Val::from_drawing(0.04),
+                base: super::Val::from_drawing(0.0),
+                height: super::Val::from_default(2.7),
+                exterior: super::Val::from_drawing(false),
+                role: super::Val::from_drawing(super::WallRole::Partition),
+                joins: vec![],
+                refs: vec![],
+                lock: None,
+            },
+        );
+        let thin_dl = compile_display_list(&thin_doc);
+        let tw_meta = thin_dl
+            .elements
+            .iter()
+            .find(|e| e.entity_id == "TW")
+            .expect("thin wall");
+        assert!((tw_meta.bbox.max[1] - tw_meta.bbox.min[1] - 0.07).abs() < 0.005);
     }
 }

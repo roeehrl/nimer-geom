@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::document::{
-    CanonicalDocument, Confidence, DraftingGeometry, Fixture, Id, OpeningKind, Source, Wall,
-    WallRole,
+    CanonicalDocument, Confidence, DraftingGeometry, Fixture, Id, JoinKind, OpeningKind, Source,
+    SwingSide, Wall, WallEnd, WallRole,
 };
 
 fn source_str(s: Source) -> &'static str {
@@ -399,6 +399,22 @@ fn oriented_rect_points(
     ]
 }
 
+#[inline(never)]
+fn add_hex_faces(fs: &mut FaceSet, b: [Point3; 4], t: [Point3; 4], mat: &str) {
+    let m = Some(mat.to_string());
+    let tol = 1.0e-5;
+    for quad in [
+        [t[0], t[1], t[2], t[3]],
+        [b[0], b[3], b[2], b[1]],
+        [b[0], b[1], t[1], t[0]],
+        [b[2], b[3], t[3], t[2]],
+        [b[1], b[2], t[2], t[1]],
+        [b[3], b[0], t[0], t[3]],
+    ] {
+        fs.add_face_from_points(&quad, &[], m.clone(), tol);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn add_oriented_box(
@@ -417,22 +433,29 @@ fn add_oriented_box(
         return;
     }
     let pts = oriented_rect_points(center, rot_deg, lx0, lx1, ly0, ly1);
-    let b0 = Point3::new(pts[0].x, pts[0].y, z0);
-    let b1 = Point3::new(pts[1].x, pts[1].y, z0);
-    let b2 = Point3::new(pts[2].x, pts[2].y, z0);
-    let b3 = Point3::new(pts[3].x, pts[3].y, z0);
-    let t0 = Point3::new(pts[0].x, pts[0].y, z1);
-    let t1 = Point3::new(pts[1].x, pts[1].y, z1);
-    let t2 = Point3::new(pts[2].x, pts[2].y, z1);
-    let t3 = Point3::new(pts[3].x, pts[3].y, z1);
-    let m = Some(mat.to_string());
-    let tol = 1.0e-5;
-    fs.add_face_from_points(&[t0, t1, t2, t3], &[], m.clone(), tol);
-    fs.add_face_from_points(&[b0, b3, b2, b1], &[], m.clone(), tol);
-    fs.add_face_from_points(&[b0, b1, t1, t0], &[], m.clone(), tol);
-    fs.add_face_from_points(&[b2, b3, t3, t2], &[], m.clone(), tol);
-    fs.add_face_from_points(&[b1, b2, t2, t1], &[], m.clone(), tol);
-    fs.add_face_from_points(&[b3, b0, t0, t3], &[], m, tol);
+    let b = [0, 1, 2, 3].map(|i| Point3::new(pts[i].x, pts[i].y, z0));
+    let t = [0, 1, 2, 3].map(|i| Point3::new(pts[i].x, pts[i].y, z1));
+    add_hex_faces(fs, b, t, mat);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn add_four_legs(
+    fs: &mut FaceSet,
+    center: Point2,
+    rot_deg: f64,
+    px: f64,
+    py: f64,
+    leg: f64,
+    z0: f64,
+    z1: f64,
+    mat: &str,
+) {
+    for (lx0, lx1) in [(-px, -px + leg), (px - leg, px)] {
+        for (ly0, ly1) in [(-py, -py + leg), (py - leg, py)] {
+            add_oriented_box(fs, center, rot_deg, lx0, lx1, ly0, ly1, z0, z1, mat);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,22 +465,19 @@ fn add_sloped_beam(fs: &mut FaceSet, p0: Point3, p1: Point3, half_w: f64, half_h
         return;
     };
     let n = dir.perp_left().scale(half_w);
-    let a0 = p0 + Vec3::new(-n.x, -n.y, -half_h);
-    let a1 = p0 + Vec3::new(n.x, n.y, -half_h);
-    let a2 = p0 + Vec3::new(n.x, n.y, half_h);
-    let a3 = p0 + Vec3::new(-n.x, -n.y, half_h);
-    let b0 = p1 + Vec3::new(-n.x, -n.y, -half_h);
-    let b1 = p1 + Vec3::new(n.x, n.y, -half_h);
-    let b2 = p1 + Vec3::new(n.x, n.y, half_h);
-    let b3 = p1 + Vec3::new(-n.x, -n.y, half_h);
-    let m = Some(mat.to_string());
-    let tol = 1.0e-5;
-    fs.add_face_from_points(&[a3, a2, b2, b3], &[], m.clone(), tol);
-    fs.add_face_from_points(&[a0, b0, b1, a1], &[], m.clone(), tol);
-    fs.add_face_from_points(&[a0, a3, b3, b0], &[], m.clone(), tol);
-    fs.add_face_from_points(&[a1, b1, b2, a2], &[], m.clone(), tol);
-    fs.add_face_from_points(&[a0, a1, a2, a3], &[], m.clone(), tol);
-    fs.add_face_from_points(&[b0, b3, b2, b1], &[], m, tol);
+    let b = [
+        p0 + Vec3::new(-n.x, -n.y, -half_h),
+        p1 + Vec3::new(-n.x, -n.y, -half_h),
+        p1 + Vec3::new(n.x, n.y, -half_h),
+        p0 + Vec3::new(n.x, n.y, -half_h),
+    ];
+    let t = [
+        p0 + Vec3::new(-n.x, -n.y, half_h),
+        p1 + Vec3::new(-n.x, -n.y, half_h),
+        p1 + Vec3::new(n.x, n.y, half_h),
+        p0 + Vec3::new(n.x, n.y, half_h),
+    ];
+    add_hex_faces(fs, b, t, mat);
 }
 
 #[inline(never)]
@@ -578,47 +598,23 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
         "chair" => {
             let seat_z = fz0 + 0.45;
             let back_h = fx.height_m.unwrap_or(0.86).clamp(0.72, 1.05);
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                hw,
-                -hd,
-                hd,
-                seat_z - 0.05,
-                seat_z,
-                "mat_furn_fabric",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                -hw + 0.06,
-                -hd,
-                hd,
-                seat_z,
-                fz0 + back_h,
-                "mat_furn_fabric",
-            );
-            let leg = 0.04;
-            for (lx0, lx1) in [(-hw + 0.02, -hw + 0.02 + leg), (hw - 0.02 - leg, hw - 0.02)] {
-                for (ly0, ly1) in [(-hd + 0.02, -hd + 0.02 + leg), (hd - 0.02 - leg, hd - 0.02)] {
-                    add_oriented_box(
-                        &mut fs,
-                        c,
-                        rot,
-                        lx0,
-                        lx1,
-                        ly0,
-                        ly1,
-                        fz0,
-                        seat_z - 0.05,
-                        "mat_furn_wood",
-                    );
-                }
+            for (x1, z0, z1) in [
+                (hw, seat_z - 0.05, seat_z),
+                (-hw + 0.06, seat_z, fz0 + back_h),
+            ] {
+                add_oriented_box(&mut fs, c, rot, -hw, x1, -hd, hd, z0, z1, "mat_furn_fabric");
             }
+            add_four_legs(
+                &mut fs,
+                c,
+                rot,
+                hw - 0.02,
+                hd - 0.02,
+                0.04,
+                fz0,
+                seat_z - 0.05,
+                "mat_furn_wood",
+            );
         }
         "bed_double" | "bed_single" | "bed" => {
             // Wooden base frame, headboard at -X, white mattress, and 1 or 2 pillows
@@ -706,54 +702,14 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
         "sofa" | "armchair" => {
             let arm = 0.16_f64.min(hd * 0.28);
             let back = 0.18_f64.min(hw * 0.30);
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                hw,
-                -hd,
-                hd,
-                elev + 0.06,
-                elev + 0.42,
-                "mat_furn_fabric",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                -hw + back,
-                -hd,
-                hd,
-                elev + 0.42,
-                elev + 0.82,
-                "mat_furn_fabric",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw + back,
-                hw,
-                -hd,
-                -hd + arm,
-                elev + 0.42,
-                elev + 0.62,
-                "mat_furn_fabric",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw + back,
-                hw,
-                hd - arm,
-                hd,
-                elev + 0.42,
-                elev + 0.62,
-                "mat_furn_fabric",
-            );
+            for (x0, x1, y0, y1, z0, z1) in [
+                (-hw, hw, -hd, hd, elev + 0.06, elev + 0.42),
+                (-hw, -hw + back, -hd, hd, elev + 0.42, elev + 0.82),
+                (-hw + back, hw, -hd, -hd + arm, elev + 0.42, elev + 0.62),
+                (-hw + back, hw, hd - arm, hd, elev + 0.42, elev + 0.62),
+            ] {
+                add_oriented_box(&mut fs, c, rot, x0, x1, y0, y1, z0, z1, "mat_furn_fabric");
+            }
         }
         "tv" => {
             let stand_d = hw.min(0.14);
@@ -803,7 +759,6 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             } else {
                 0.75
             };
-            let leg = 0.055;
             add_oriented_box(
                 &mut fs,
                 c,
@@ -816,22 +771,17 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 elev + h,
                 "mat_furn_wood",
             );
-            for (lx0, lx1) in [(-hw + 0.03, -hw + 0.03 + leg), (hw - 0.03 - leg, hw - 0.03)] {
-                for (ly0, ly1) in [(-hd + 0.03, -hd + 0.03 + leg), (hd - 0.03 - leg, hd - 0.03)] {
-                    add_oriented_box(
-                        &mut fs,
-                        c,
-                        rot,
-                        lx0,
-                        lx1,
-                        ly0,
-                        ly1,
-                        elev,
-                        elev + h - 0.04,
-                        "mat_furn_wood",
-                    );
-                }
-            }
+            add_four_legs(
+                &mut fs,
+                c,
+                rot,
+                hw - 0.03,
+                hd - 0.03,
+                0.055,
+                elev,
+                elev + h - 0.04,
+                "mat_furn_wood",
+            );
         }
         "rug" => {
             add_oriented_box(
@@ -848,6 +798,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             );
         }
         "wardrobe" => {
+            // Doors face -Y.
             add_oriented_box(
                 &mut fs,
                 c,
@@ -1013,6 +964,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             );
         }
         "wc" | "toilet" => {
+            // Cistern at -Y, bowl extending toward +Y.
             add_oriented_box(
                 &mut fs,
                 c,
@@ -1099,6 +1051,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             );
         }
         "washer" => {
+            // Drum door faces +Y.
             add_oriented_box(
                 &mut fs,
                 c,
@@ -1125,30 +1078,39 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             );
         }
         "shower" => {
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                hw,
-                -hd,
-                hd,
-                elev,
-                elev + 0.06,
-                "mat_sanitary_porcelain",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -hw,
-                hw,
-                hd - 0.025,
-                hd,
-                elev + 0.06,
-                elev + 1.95,
-                "mat_glass",
-            );
+            // 0.05 m porcelain tray + clear glass screen (L-shaped at +X/+Y corner when wide enough).
+            let has_side = hw >= 0.35 && hd >= 0.35;
+            for (x0, x1, y0, y1, z0, z1, mat) in [
+                (
+                    -hw,
+                    hw,
+                    -hd,
+                    hd,
+                    elev,
+                    elev + 0.05,
+                    "mat_sanitary_porcelain",
+                ),
+                (
+                    -hw,
+                    hw,
+                    hd - 0.018,
+                    hd,
+                    elev + 0.05,
+                    elev + 1.95,
+                    "mat_glass",
+                ),
+                (
+                    hw - 0.018,
+                    hw,
+                    -hd,
+                    if has_side { hd - 0.018 } else { -hd },
+                    elev + 0.05,
+                    elev + 1.95,
+                    "mat_glass",
+                ),
+            ] {
+                add_oriented_box(&mut fs, c, rot, x0, x1, y0, y1, z0, z1, mat);
+            }
         }
         _ => {
             add_oriented_box(
@@ -1291,50 +1253,73 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
 
         let (kind_str, default_mat) = match op.kind {
             OpeningKind::Door => {
-                let jamb = 0.055;
-                for (lx0, lx1, z_lo, z_hi) in [
-                    (-hw, -hw + jamb, z0, z0 + op_h),
-                    (hw - jamb, hw, z0, z0 + op_h),
-                    (-hw, hw, z0 + op_h - jamb, z0 + op_h),
-                ] {
-                    add_oriented_box(
-                        &mut fs,
-                        c,
-                        rot_deg,
-                        lx0,
-                        lx1,
-                        -half_th,
-                        half_th,
-                        z_lo,
-                        z_hi,
-                        "mat_door_wood",
-                    );
+                let mut is_sliding = op
+                    .swing
+                    .as_ref()
+                    .map(|s| s.hinge == SwingSide::Sliding)
+                    .unwrap_or(false);
+                if !is_sliding {
+                    'chk: for r in &op.refs {
+                        for hid in &r.handles {
+                            if let Some(rec) = doc.drafting.get(hid) {
+                                if matches!(
+                                    rec.ext.get("door_kind").and_then(|v| v.as_str()),
+                                    Some("sliding" | "pocket")
+                                ) {
+                                    is_sliding = true;
+                                    break 'chk;
+                                }
+                            }
+                        }
+                    }
                 }
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    -hw + jamb,
-                    hw - jamb,
-                    -0.025,
-                    0.025,
-                    z0 + 0.01,
-                    z0 + op_h - jamb,
-                    "mat_door_wood",
-                );
-                // Small metal handle plate
-                add_oriented_box(
-                    &mut fs,
-                    c,
-                    rot_deg,
-                    hw - jamb - 0.14,
-                    hw - jamb - 0.06,
-                    -0.045,
-                    0.045,
-                    z0 + 0.96,
-                    z0 + 1.04,
-                    "mat_railing",
-                );
+                // Slim recessed leaf + top track for sliding/pocket doors (no perpendicular fin).
+                let (jamb, top_h, leaf_hy, h_y, h_z0, h_z1, top_mat, top_hy) = if is_sliding {
+                    (
+                        0.045,
+                        0.055,
+                        0.018,
+                        0.026,
+                        0.90,
+                        1.12,
+                        "mat_window_frame",
+                        0.032,
+                    )
+                } else {
+                    (
+                        0.055,
+                        0.055,
+                        0.025,
+                        0.045,
+                        0.96,
+                        1.04,
+                        "mat_door_wood",
+                        half_th,
+                    )
+                };
+                for (lx0, lx1, ly, z_lo, z_hi, mat) in [
+                    (-hw, -hw + jamb, half_th, z0, z0 + op_h, "mat_door_wood"),
+                    (hw - jamb, hw, half_th, z0, z0 + op_h, "mat_door_wood"),
+                    (-hw, hw, top_hy, z0 + op_h - top_h, z0 + op_h, top_mat),
+                    (
+                        -hw + jamb,
+                        hw - jamb,
+                        leaf_hy,
+                        z0 + 0.01,
+                        z0 + op_h - top_h,
+                        "mat_door_wood",
+                    ),
+                    (
+                        hw - jamb - 0.13,
+                        hw - jamb - 0.06,
+                        h_y,
+                        z0 + h_z0,
+                        z0 + h_z1,
+                        "mat_railing",
+                    ),
+                ] {
+                    add_oriented_box(&mut fs, c, rot_deg, lx0, lx1, -ly, ly, z_lo, z_hi, mat);
+                }
                 ("door", "mat_door_wood")
             }
             OpeningKind::Window => {
@@ -2037,6 +2022,7 @@ fn strip_closing_duplicate(mut pts: Vec<Point2>) -> Vec<Point2> {
     pts
 }
 
+#[inline(never)]
 fn synthesize_wall_faceset(
     doc: &CanonicalDocument,
     wall: &Wall,
@@ -2051,7 +2037,35 @@ fn synthesize_wall_faceset(
     let z0 = storey_elev + wall.base.value;
     let h = wall.height.value.max(0.1);
     let z_top = z0 + h;
-    let half_th = (0.5 * wall.thickness.value).max(0.02);
+    let eff_th = if wall.thickness.value < 0.06 {
+        0.07
+    } else {
+        wall.thickness.value
+    };
+    let half_th = 0.5 * eff_th;
+    // Extend end faces at L/T joins by half of the adjacent wall's thickness to close outer corner notches.
+    let (mut ext_start, mut ext_end) = (0.0_f64, 0.0_f64);
+    for j in &wall.joins {
+        if !matches!(j.kind, JoinKind::L | JoinKind::T) {
+            continue;
+        }
+        let Some(adj) = doc.building.walls.get(&j.wall) else {
+            continue;
+        };
+        if adj.storey != wall.storey {
+            continue;
+        }
+        if let Some(adj_dir) = adj.primary_line().and_then(|al| al.direction()) {
+            if dir.cross(adj_dir).abs() <= 0.15 {
+                continue;
+            }
+        }
+        let pad = 0.5 * adj.thickness.value.max(0.0);
+        match j.at {
+            WallEnd::Start => ext_start = ext_start.max(pad),
+            WallEnd::End => ext_end = ext_end.max(pad),
+        }
+    }
     let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
     let mat = match wall.role.value {
         WallRole::ProtectedRoom => "mat_concrete_mamad",
@@ -2063,7 +2077,7 @@ fn synthesize_wall_faceset(
     // Includes both direct `op.host == wall.id` openings and parallel overlapping same-storey
     // openings within `wall.thickness * 0.65 + 0.14 m` and 12 deg.
     let mut holes: Vec<(f64, f64, f64, f64)> = Vec::new();
-    let mut t_breaks: Vec<f64> = vec![0.0, wlen];
+    let mut t_breaks: Vec<f64> = vec![-ext_start, wlen + ext_end];
     for op in doc.building.openings.values() {
         if op.storey != wall.storey {
             continue;
@@ -2108,12 +2122,9 @@ fn synthesize_wall_faceset(
 
     if holes.is_empty() {
         let half_n = dir.perp_left().scale(half_th);
-        let footprint = [
-            line.start - half_n,
-            line.end - half_n,
-            line.end + half_n,
-            line.start + half_n,
-        ];
+        let p0 = line.start - dir.scale(ext_start);
+        let p1 = line.end + dir.scale(ext_end);
+        let footprint = [p0 - half_n, p1 - half_n, p1 + half_n, p0 + half_n];
         return FaceSet::make_extruded_polygon(&footprint, &[], z0, h, None).map(|(fs, _)| fs);
     }
 
