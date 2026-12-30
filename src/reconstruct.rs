@@ -993,19 +993,21 @@ fn heal_wall_centerline_corners(walls: &mut [(Wall, String)]) {
 }
 
 fn is_explicit_wall_layer(ln_lower: &str) -> bool {
-    ln_lower == "w"
-        || ln_lower.starts_with("w-")
-        || ln_lower.starts_with("w_")
+    let norm = normalize_hebrew_geom_label(ln_lower);
+    norm == "w"
+        || norm.starts_with("w-")
+        || norm.starts_with("w_")
         || contains_token(
-            ln_lower,
-            "wall|קיר|a-conc|a-block|conc|בטון|בלוק|ממד|mamad|100d",
+            &norm,
+            "wall|קיר|קירות|מחיצ|גבס|a-conc|a-block|conc|בטון|בלוק|בלוקים|ממד|ממ\"ד|ממ״ד|ממ\"ק|ממ״ק|ממ\"מ|ממ״מ|מקלט|mamad|100d",
         )
 }
 
 fn is_excluded_non_wall_layer(ln_lower: &str) -> bool {
+    let norm = normalize_hebrew_geom_label(ln_lower);
     contains_token(
-        ln_lower,
-        "dim|מידות|text|טקסט|anno|note|furn|ריהוט|sanit|סניטר|kitch|מטבח|door|דלת|win|חלון|glaz|open|פתח|maake|מעקה|rail|rizuf|ריצוף|tile|area|שטח|m2|m3|m4|drain|ניקוז|inst|plumb|elec|חשמל|hu|hvac|מיזוג|gas|גז|hatch|הריסה|demo|grid|axis|ציר|symb|border|title|defpoints|user|hid|סקיצה|garbich|xref",
+        &norm,
+        "dim|מידות|text|טקסט|מלל|anno|note|furn|ריהוט|sanit|סניטר|kitch|מטבח|door|דלת|win|חלון|glaz|open|פתח|maake|מעקה|rail|rizuf|ריצוף|tile|area|שטח|m2|m3|m4|drain|ניקוז|inst|plumb|אינסטל|elec|חשמל|hu|hvac|מיזוג|gas|גז|hatch|הריסה|demo|grid|axis|ציר|symb|border|title|defpoints|user|hid|סקיצה|garbich|xref|קו בניין|קו בנין|קווי בניין|גבול מגרש|חץ צפון|פיתוח|מדידה|טופוגרפ",
     )
 }
 
@@ -1169,15 +1171,104 @@ fn contains_token(haystack: &str, pipe_list: &str) -> bool {
     pipe_list.split('|').any(|n| haystack.contains(n))
 }
 
+fn normalize_hebrew_geom_label(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let expanded = stripped
+        .replace("%%p", "±")
+        .replace("%%P", "±")
+        .replace("%%c", "⌀")
+        .replace("%%C", "⌀")
+        .replace("%%d", "°")
+        .replace("%%D", "°");
+    let chars: Vec<char> = expanded.chars().collect();
+    let mut quoted = String::with_capacity(expanded.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '\'' && chars[i + 1] == '\'' {
+            let prev_heb = i > 0 && ('\u{05D0}'..='\u{05EA}').contains(&chars[i - 1]);
+            let next_heb = i + 2 < chars.len() && ('\u{05D0}'..='\u{05EA}').contains(&chars[i + 2]);
+            if prev_heb || next_heb {
+                quoted.push('"');
+                i += 2;
+                continue;
+            }
+        }
+        quoted.push(chars[i]);
+        i += 1;
+    }
+    const REVERSED: &[&str] = &[
+        "ד\"ממ",
+        "ד״ממ",
+        "ק\"ממ",
+        "ק״ממ",
+        "מ\"ממ",
+        "מ״ממ",
+        "בוטר",
+        "רדח",
+        "המוק",
+        "תמוק",
+        "עקרק",
+        "ןולס",
+        "חבטמ",
+        "תספרמ",
+        "םיתוריש",
+        "החלקמ",
+        "היטבמא",
+        "ןסחמ",
+        "ףתרמ",
+    ];
+    const LOGICAL: &[&str] = &[
+        "ממ\"ד",
+        "ממ״ד",
+        "ממ\"ק",
+        "ממ״ק",
+        "ממ\"מ",
+        "ממ״מ",
+        "רטוב",
+        "חדר",
+        "קומה",
+        "קומת",
+        "קרקע",
+        "סלון",
+        "מטבח",
+        "מרפסת",
+        "שירותים",
+        "מקלחת",
+        "אמבטיה",
+        "מחסן",
+        "מרתף",
+    ];
+    let rev_hits = REVERSED.iter().filter(|w| quoted.contains(**w)).count();
+    let fwd_hits = LOGICAL.iter().filter(|w| quoted.contains(**w)).count();
+    if rev_hits > fwd_hits {
+        quoted.chars().rev().collect()
+    } else {
+        quoted
+    }
+}
+
 pub fn classify_room_name_and_fixtures(
     name: &str,
     fixtures: &[String],
 ) -> (String, Option<String>) {
-    let low = name.trim().to_ascii_lowercase();
+    let raw_low = name.trim().to_ascii_lowercase();
     // Reject callout, dimension, and DXF formatting notes so they never become room kinds.
-    if contains_token(&low, "לפחות|ס\"מ נטו|ס״מ נטו|משטח אזהרה|%%") {
+    if contains_token(&raw_low, "לפחות|ס\"מ נטו|ס״מ נטו|משטח אזהרה|%%") {
         return ("unknown".into(), None);
     }
+    let low = normalize_hebrew_geom_label(&raw_low);
 
     let is_corridor = contains_token(&low, "פרוזדור|מסדרון|מבואה|מבואת|corridor|hall|foyer");
     let is_wc = contains_token(
@@ -1194,7 +1285,7 @@ pub fn classify_room_name_and_fixtures(
     let kind = if !is_corridor
         && contains_token(
             &low,
-            "ממ\"ד|ממ״ד|ממד|ממ\"מ|ממ״מ|ממ\"ק|ממ״ק|מקלט|mamad|shelter",
+            "ממ\"ד|ממ״ד|ממד|ממ\"מ|ממ״מ|מממ|ממ\"ק|ממ״ק|ממק|מקלט|מרחב מוגן|mamad|mamak|shelter",
         )
     {
         "shelter"
@@ -1206,13 +1297,15 @@ pub fn classify_room_name_and_fixtures(
         "toilet"
     } else if contains_token(&low, "מקלחת|shower") {
         "shower"
-    } else if contains_token(&low, "אמבט|רחצה|bath") {
+    } else if contains_token(&low, "חדר רטוב|אמבט|רחצה|bath") {
         "bathroom"
     } else if contains_token(&low, "מטבח|kitchen") {
         "kitchen"
     } else if is_corridor {
         "corridor"
-    } else if contains_token(&low, "מרפסת|balcony") {
+    } else if contains_token(&low, "מרפסת שירות|מסתור|מיסתור") {
+        "service"
+    } else if contains_token(&low, "מרפסת|גזוזטרה|balcony") {
         "balcony"
     } else if contains_token(
         &low,
@@ -1222,13 +1315,13 @@ pub fn classify_room_name_and_fixtures(
     } else if is_roof
         || contains_token(
             &low,
-            "מגופים|מכונות|תקשורת|משאבות|חשמל|אשפה|מיחזור|ספרינקלרים|מתזים|מז\"ח|מז״ח|מפוחים|חלל טכני|חדר טכני|ח.טכני|ח. טכני|מ.א.|technical|בור חלחול|חלחול|בור ספיגה|בור שומן|שצ\"פ|שצ״פ|שצפ|שפ\"פ|שפ״פ|גינה|חצר|רחבה|מסתור|מיסתור",
+            "מגופים|מכונות|תקשורת|משאבות|חשמל|אשפה|מיחזור|ספרינקלרים|מתזים|מז\"ח|מז״ח|מפוחים|חלל טכני|חדר טכני|ח.טכני|ח. טכני|מ.א.|technical|בור חלחול|חלחול|בור ספיגה|בור שומן|שצ\"פ|שצ״פ|שצפ|שפ\"פ|שפ״פ|גינה|חצר|רחבה",
         )
     {
         "service"
     } else if contains_token(
         &low,
-        "שינה|סלון|מגורים|ילדים|הורים|אורחים|bedroom|living",
+        "שינה|סלון|מגורים|ילדים|הורים|אורחים|גלריה|עליית גג|bedroom|living",
     ) {
         "habitable"
     } else if fixtures.iter().any(|f| f == "shower" || f == "bath") {
@@ -1597,7 +1690,21 @@ pub fn judge_wall(
         || ev
             .layer_name
             .as_deref()
-            .map(|l| contains_token(&l.to_ascii_lowercase(), "mamad|ממד|shelter"))
+            .map(|l| {
+                let norm = normalize_hebrew_geom_label(&l.to_ascii_lowercase());
+                contains_token(
+                    &norm,
+                    "mamad|mamak|ממד|ממ\"ד|ממ״ד|ממ\"ק|ממ״ק|ממ\"מ|ממ״מ|מקלט|מרחב מוגן|קיר הדף|shelter",
+                )
+            })
+            .unwrap_or(false)
+        || ev
+            .structural_note
+            .as_deref()
+            .map(|n| {
+                let norm = normalize_hebrew_geom_label(&n.to_ascii_lowercase());
+                contains_token(&norm, "ממ\"ד|ממ״ד|ממ\"ק|ממ״ק|קיר הדף|מרחב מוגן")
+            })
             .unwrap_or(false)
     {
         push_reason(
@@ -1979,5 +2086,26 @@ mod tests {
             classify_room_name_and_fixtures("showcase", &[]),
             ("unknown".into(), None)
         );
+
+        // Visual-order Hebrew, double-apostrophe quotes, wet room, and Israeli layers
+        assert_eq!(
+            classify_room_name_and_fixtures("ד\"ממ", &[]),
+            ("shelter".into(), None)
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("ממ''ד", &[]),
+            ("shelter".into(), None)
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("בוטר רדח", &[]),
+            ("bathroom".into(), Some("bath".into()))
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("מרפסת שירות", &[]),
+            ("service".into(), None)
+        );
+        assert!(super::is_explicit_wall_layer("קירות בטון"));
+        assert!(super::is_excluded_non_wall_layer("קו בניין"));
+        assert!(super::is_excluded_non_wall_layer("גבול מגרש"));
     }
 }
