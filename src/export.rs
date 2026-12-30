@@ -1294,13 +1294,12 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
             .map(|s| s.elevation.value)
             .unwrap_or(0.0);
         let wall_z0 = elev + wall.base.value;
-        let wall_h = wall.height.value.max(0.1);
-        let z0 = wall_z0 + op.sill.value.max(0.0);
-        let op_h = op
-            .height
-            .value
-            .min(wall_h - op.sill.value.max(0.0))
-            .max(0.1);
+        let wall_top = wall_z0 + wall.height.value.max(0.1);
+        let z0 = (elev + op.sill.value.max(0.0)).max(wall_z0);
+        if z0 >= wall_top - 0.05 {
+            continue;
+        }
+        let op_h = op.height.value.min(wall_top - z0).max(0.1);
         let c = line.start + dir.scale(op.offset.clamp(0.0, line.length()));
         let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
         let hw = (op.width.value * 0.5).max(0.18);
@@ -1925,7 +1924,7 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                     elev + 0.105,
                     "mat_railing",
                 );
-                let n_posts = (len / 1.20).ceil().max(1.0) as usize;
+                let n_posts = (len / 1.35).ceil().max(1.0) as usize;
                 for k in 0..=n_posts {
                     let t = (k as f64) / (n_posts as f64);
                     let post_pt = p0 + dir.scale(t * len);
@@ -1942,15 +1941,15 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                         "mat_railing",
                     );
                 }
-                let n_pickets = (len / 0.18).floor() as usize;
+                let n_pickets = (len / 0.28).floor() as usize;
                 for k in 1..n_pickets {
-                    let dist = (k as f64) * 0.18;
-                    if dist >= len - 0.06 {
+                    let dist = (k as f64) * 0.28;
+                    if dist >= len - 0.08 {
                         break;
                     }
                     let post_spacing = len / (n_posts as f64);
                     let rem = dist % post_spacing;
-                    if rem < 0.045 || (post_spacing - rem) < 0.045 {
+                    if rem < 0.055 || (post_spacing - rem) < 0.055 {
                         continue;
                     }
                     let picket_pt = p0 + dir.scale(dist);
@@ -1958,10 +1957,10 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                         &mut fs,
                         picket_pt,
                         rot_deg,
-                        -0.007,
-                        0.007,
-                        -0.007,
-                        0.007,
+                        -0.008,
+                        0.008,
+                        -0.008,
+                        0.008,
                         elev + 0.09,
                         elev + h - 0.045,
                         "mat_railing",
@@ -2034,39 +2033,121 @@ fn synthesize_wall_faceset(
 ) -> Option<FaceSet> {
     let line = wall.primary_line()?;
     let dir = line.direction()?;
-    let half_n = dir.perp_left().scale(0.5 * wall.thickness.value);
+    let wlen = line.length();
+    if wlen < 1.0e-4 {
+        return None;
+    }
     let z0 = storey_elev + wall.base.value;
     let h = wall.height.value.max(0.1);
-    let footprint = [
-        line.start - half_n,
-        line.end - half_n,
-        line.end + half_n,
-        line.start + half_n,
-    ];
-    let (mut wall_fs, _) = FaceSet::make_extruded_polygon(&footprint, &[], z0, h, None)?;
+    let z_top = z0 + h;
+    let half_th = (0.5 * wall.thickness.value).max(0.02);
+    let rot_deg = crate::math::d_atan2(dir.y, dir.x).to_degrees();
+    let mat = match wall.role.value {
+        WallRole::ProtectedRoom => "mat_concrete_mamad",
+        WallRole::LoadBearing => "mat_wall_structural",
+        _ => "mat_wall_partition",
+    };
 
-    // Subtract hosted opening void boxes via clean-room BSP boolean subtraction!
+    // Collect exact hosted rectangular cutouts [t_lo, t_hi] x [oz_lo, oz_hi] in wall coords.
+    // Opening sill elevations are storey-relative, clamped cleanly into [z0, z_top].
+    let mut holes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut t_breaks: Vec<f64> = vec![0.0, wlen];
     for op in doc.building.openings.values() {
         if op.host != wall.id {
             continue;
         }
-        let wlen = line.length();
-        let c = line.start + dir.scale(op.offset.clamp(0.0, wlen));
-        let half_ow = dir.scale(0.5 * op.width.value);
-        // Overshoot thickness slightly so BSP subtraction cuts cleanly through both wall faces
-        let cut_n = dir.perp_left().scale(0.5 * wall.thickness.value + 0.05);
-        let cut_footprint = [
-            c - half_ow - cut_n,
-            c + half_ow - cut_n,
-            c + half_ow + cut_n,
-            c - half_ow + cut_n,
+        let off = op.offset.clamp(0.0, wlen);
+        let hw = (0.5 * op.width.value).max(0.12);
+        let t_lo = (off - hw).max(0.0);
+        let t_hi = (off + hw).min(wlen);
+        if t_hi - t_lo < 0.04 {
+            continue;
+        }
+        let oz_lo = (storey_elev + op.sill.value.max(0.0)).max(z0);
+        if oz_lo >= z_top - 0.04 {
+            continue;
+        }
+        let oz_hi = (oz_lo + op.height.value.max(0.1)).min(z_top);
+        if oz_hi - oz_lo < 0.04 {
+            continue;
+        }
+        holes.push((t_lo, t_hi, oz_lo, oz_hi));
+        t_breaks.push(t_lo);
+        t_breaks.push(t_hi);
+    }
+
+    if holes.is_empty() {
+        let half_n = dir.perp_left().scale(half_th);
+        let footprint = [
+            line.start - half_n,
+            line.end - half_n,
+            line.end + half_n,
+            line.start + half_n,
         ];
-        let sill_z = z0 + op.sill.value.max(0.0);
-        let cut_h = op.height.value.min(h - op.sill.value.max(0.0)).max(0.1);
-        if let Some((cutter_fs, _)) =
-            FaceSet::make_extruded_polygon(&cut_footprint, &[], sill_z, cut_h, None)
-        {
-            wall_fs = wall_fs.boolean_subtract(&cutter_fs, 1.0e-4);
+        return FaceSet::make_extruded_polygon(&footprint, &[], z0, h, None).map(|(fs, _)| fs);
+    }
+
+    // Exact parametric slicing along wall axis avoids coplanar BSP boolean failures on
+    // floor-to-ceiling sliding doors (`sill == 0`) and flush-top openings.
+    t_breaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut uniq_t: Vec<f64> = Vec::with_capacity(t_breaks.len());
+    for tv in t_breaks {
+        if uniq_t.last().map(|&p| (tv - p) > 1.0e-3).unwrap_or(true) {
+            uniq_t.push(tv);
+        }
+    }
+
+    let mut wall_fs = FaceSet::new();
+    for seg in uniq_t.windows(2) {
+        let ta = seg[0];
+        let tb = seg[1];
+        if tb - ta < 1.0e-3 {
+            continue;
+        }
+        let tm = 0.5 * (ta + tb);
+        let mut z_cuts: Vec<(f64, f64)> = holes
+            .iter()
+            .filter(|(hl, hh, _, _)| tm > *hl + 1.0e-4 && tm < *hh - 1.0e-4)
+            .map(|(_, _, zl, zh)| (*zl, *zh))
+            .collect();
+        z_cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Merge overlapping vertical cutout intervals and emit complementary solid wall spans.
+        let mut cur_z = z0;
+        let mid_pt = line.start + dir.scale(tm);
+        let half_span = 0.5 * (tb - ta);
+        for (cz0, cz1) in z_cuts {
+            if cz0 > cur_z + 0.01 {
+                add_oriented_box(
+                    &mut wall_fs,
+                    mid_pt,
+                    rot_deg,
+                    -half_span,
+                    half_span,
+                    -half_th,
+                    half_th,
+                    cur_z,
+                    cz0,
+                    mat,
+                );
+            }
+            if cz1 > cur_z {
+                cur_z = cz1;
+            }
+        }
+        if z_top > cur_z + 0.01 {
+            add_oriented_box(
+                &mut wall_fs,
+                mid_pt,
+                rot_deg,
+                -half_span,
+                half_span,
+                -half_th,
+                half_th,
+                cur_z,
+                z_top,
+                mat,
+            );
         }
     }
     Some(wall_fs)

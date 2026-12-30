@@ -1896,3 +1896,83 @@ fn test_50_metal_vs_glass_balcony_railings() {
         "glass-labeled railing must emit mat_glass panel"
     );
 }
+
+#[test]
+fn test_51_coplanar_sliding_door_cutout_and_storey_sill() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F2".into(),
+        Storey {
+            id: "F2".into(),
+            name: BilingualText::new("קומה 2", "Floor 2"),
+            order: 2,
+            elevation: Val::from_drawing(6.60),
+            floor_to_floor: Val::from_drawing(3.30),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    doc.building.walls.insert(
+        "W1".into(),
+        nimer_geom::document::Wall {
+            id: "W1".into(),
+            label: "W1".into(),
+            storey: "F2".into(),
+            axis: vec![Curve2::Line(Line2 {
+                start: Point2::new(0.0, 0.0),
+                end: Point2::new(6.0, 0.0),
+            })],
+            thickness: Val::from_drawing(0.25),
+            base: Val::from_drawing(-0.40),
+            height: Val::from_drawing(3.30),
+            role: Val::from_drawing(WallRole::LoadBearing),
+            exterior: Val::from_drawing(true),
+            joins: Vec::new(),
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    doc.building.openings.insert(
+        "O1".into(),
+        nimer_geom::document::Opening {
+            id: "O1".into(),
+            kind: OpeningKind::Window,
+            label: "Balcony Sliding Door".into(),
+            storey: "F2".into(),
+            host: "W1".into(),
+            offset: 3.0,
+            width: Val::from_drawing(4.80),
+            clear_width: None,
+            height: Val::from_drawing(2.90),
+            sill: Val::from_drawing(0.0),
+            swing: None,
+            blast: false,
+            derived_center: Point2::new(3.0, 0.0),
+            derived_rotation_deg: 0.0,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+    let dl = compile_display_list(&doc);
+    let wall_tris: usize = dl
+        .batches_3d
+        .iter()
+        .filter(|b| b.material_id == "mat_wall_structural")
+        .map(|b| b.indices_u32.len() / 3)
+        .sum();
+    // 2 side piers + 1 slab-edge drop apron under the opening = >= 3 boxes (>= 36 tris)
+    assert!(
+        wall_tris >= 36,
+        "expected punched piers + drop apron (not a solid 12-tri box), got {wall_tris}"
+    );
+    let win_el = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "O1")
+        .expect("window element");
+    assert!(
+        (win_el.bbox.min[2] - 6.60).abs() < 1.0e-3,
+        "opening sill=0.0 must align to storey elevation 6.60 (not wall base 6.20), got {}",
+        win_el.bbox.min[2]
+    );
+}
