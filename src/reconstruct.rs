@@ -1359,16 +1359,29 @@ pub fn judge_wall(
 
     let ev = wall_evidence(doc, wall_id, ctx)?;
     let mut reasons: Vec<Reason> = Vec::new();
+    #[inline(never)]
+    fn push_reason(
+        out: &mut Vec<Reason>,
+        evidence_kind: &str,
+        points_to: &str,
+        weight: f64,
+        he: String,
+        en: String,
+    ) {
+        out.push(Reason {
+            evidence_kind: evidence_kind.into(),
+            points_to: points_to.into(),
+            weight,
+            text: BilingualText::new(he, en),
+        });
+    }
 
     // Hard envelope checks first: Protected Room (`ממ"ד`) and Shaft/Core (`פיר`/`גרעין`)
     if ev.adjacent_room_uses.iter().any(|u| u == "shelter")
         || ev
             .layer_name
             .as_deref()
-            .map(|l| {
-                let low = l.to_lowercase();
-                low.contains("mamad") || low.contains("ממד") || low.contains("shelter")
-            })
+            .map(|l| contains_token(&l.to_lowercase(), "mamad|ממד|shelter"))
             .unwrap_or(false)
     {
         reasons.push(Reason {
@@ -1404,13 +1417,7 @@ pub fn judge_wall(
         || ev
             .layer_name
             .as_deref()
-            .map(|l| {
-                let low = l.to_lowercase();
-                low.contains("shaft")
-                    || low.contains("core")
-                    || low.contains("פיר")
-                    || low.contains("גרעין")
-            })
+            .map(|l| contains_token(&l.to_lowercase(), "shaft|core|פיר|גרעין"))
             .unwrap_or(false)
     {
         reasons.push(Reason {
@@ -1488,68 +1495,53 @@ pub fn judge_wall(
     // 3. Layer name evidence (Hebrew & English architectural conventions)
     if let Some(ln) = &ev.layer_name {
         let low = ln.to_lowercase();
-        if low.contains("מחיצ")
-            || low.contains("גבס")
-            || low.contains("part")
-            || low.contains("gypsum")
-            || low.contains("int-wall")
-        {
+        if contains_token(&low, "מחיצ|גבס|part|gypsum|int-wall") {
             partition_score += 2.0;
-            reasons.push(Reason {
-                evidence_kind: "layer".into(),
-                points_to: "partition".into(),
-                weight: 2.0,
-                text: BilingualText::new(
-                    format!("שכבת מחיצות ({ln})"),
-                    format!("Partition layer ({ln})"),
-                ),
-            });
-        } else if low.contains("קונסט")
-            || low.contains("בטון")
-            || low.contains("נושא")
-            || low.contains("struct")
-            || low.contains("conc")
-            || low.contains("bear")
-        {
+            push_reason(
+                &mut reasons,
+                "layer",
+                "partition",
+                2.0,
+                format!("שכבת מחיצות ({ln})"),
+                format!("Partition layer ({ln})"),
+            );
+        } else if contains_token(&low, "קונסט|בטון|נושא|struct|conc|bear") {
             let w = if ctx.has_structural_sheet { 4.5 } else { 3.0 };
             bearing_score += w;
-            reasons.push(Reason {
-                evidence_kind: "layer".into(),
-                points_to: "load_bearing".into(),
-                weight: w,
-                text: BilingualText::new(
-                    format!("שכבת שלד / בטון ({ln})"),
-                    format!("Structural / concrete layer ({ln})"),
-                ),
-            });
+            push_reason(
+                &mut reasons,
+                "layer",
+                "load_bearing",
+                w,
+                format!("שכבת שלד / בטון ({ln})"),
+                format!("Structural / concrete layer ({ln})"),
+            );
         }
     }
 
     // 4. Hatch pattern evidence
     for pat in &ev.hatch_patterns {
         let low = pat.to_lowercase();
-        if low.contains("conc") || low.contains("בטון") {
+        if contains_token(&low, "conc|בטון") {
             bearing_score += 2.5;
-            reasons.push(Reason {
-                evidence_kind: "hatch".into(),
-                points_to: "load_bearing".into(),
-                weight: 2.5,
-                text: BilingualText::new(
-                    format!("קיווקוו בטון ({pat})"),
-                    format!("Concrete hatch pattern ({pat})"),
-                ),
-            });
-        } else if low.contains("gypsum") || low.contains("גבס") || low.contains("block") {
+            push_reason(
+                &mut reasons,
+                "hatch",
+                "load_bearing",
+                2.5,
+                format!("קיווקוו בטון ({pat})"),
+                format!("Concrete hatch pattern ({pat})"),
+            );
+        } else if contains_token(&low, "gypsum|גבס|block") {
             partition_score += 1.5;
-            reasons.push(Reason {
-                evidence_kind: "hatch".into(),
-                points_to: "partition".into(),
-                weight: 1.5,
-                text: BilingualText::new(
-                    format!("קיווקוו מחיצה ({pat})"),
-                    format!("Partition hatch pattern ({pat})"),
-                ),
-            });
+            push_reason(
+                &mut reasons,
+                "hatch",
+                "partition",
+                1.5,
+                format!("קיווקוו מחיצה ({pat})"),
+                format!("Partition hatch pattern ({pat})"),
+            );
         }
     }
 
@@ -1557,27 +1549,25 @@ pub fn judge_wall(
     match ev.vertically_aligned_below {
         Some(true) => {
             bearing_score += 1.5;
-            reasons.push(Reason {
-                evidence_kind: "vertical_alignment".into(),
-                points_to: "load_bearing".into(),
-                weight: 1.5,
-                text: BilingualText::new(
-                    "עומד מעל קיר בקומה שמתחתיו",
-                    "Stands directly above a wall on the lower storey",
-                ),
-            });
+            push_reason(
+                &mut reasons,
+                "vertical_alignment",
+                "load_bearing",
+                1.5,
+                "עומד מעל קיר בקומה שמתחתיו".into(),
+                "Stands directly above a wall on the lower storey".into(),
+            );
         }
         Some(false) => {
             partition_score += 1.5;
-            reasons.push(Reason {
-                evidence_kind: "vertical_alignment".into(),
-                points_to: "partition".into(),
-                weight: 1.5,
-                text: BilingualText::new(
-                    "אין קיר מתחתיו בקומה התחתונה",
-                    "No supporting wall directly below on lower storey",
-                ),
-            });
+            push_reason(
+                &mut reasons,
+                "vertical_alignment",
+                "partition",
+                1.5,
+                "אין קיר מתחתיו בקומה התחתונה".into(),
+                "No supporting wall directly below on lower storey".into(),
+            );
         }
         None => {}
     }
@@ -1585,29 +1575,26 @@ pub fn judge_wall(
     // 6. Structural note evidence (outweighs architectural heuristics!)
     if let Some(note) = &ev.structural_note {
         let low = note.to_lowercase();
-        if low.contains("נושא") || low.contains("בטון") || low.contains("bearing") {
+        if contains_token(&low, "נושא|בטון|bearing") {
             bearing_score += 5.0;
-            reasons.push(Reason {
-                evidence_kind: "note".into(),
-                points_to: "load_bearing".into(),
-                weight: 5.0,
-                text: BilingualText::new(
-                    format!("הערה בשרטוט: {note}"),
-                    format!("Drawing note: {note}"),
-                ),
-            });
-        } else if low.contains("גבס") || low.contains("מחיצה") || low.contains("partition")
-        {
+            push_reason(
+                &mut reasons,
+                "note",
+                "load_bearing",
+                5.0,
+                format!("הערה בשרטוט: {note}"),
+                format!("Drawing note: {note}"),
+            );
+        } else if contains_token(&low, "גבס|מחיצה|partition") {
             partition_score += 3.5;
-            reasons.push(Reason {
-                evidence_kind: "note".into(),
-                points_to: "partition".into(),
-                weight: 3.5,
-                text: BilingualText::new(
-                    format!("הערה בשרטוט: {note}"),
-                    format!("Drawing note: {note}"),
-                ),
-            });
+            push_reason(
+                &mut reasons,
+                "note",
+                "partition",
+                3.5,
+                format!("הערה בשרטוט: {note}"),
+                format!("Drawing note: {note}"),
+            );
         }
     }
 
