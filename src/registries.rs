@@ -832,8 +832,8 @@ impl CheckRegistry {
                         continue;
                     }
                     let lbl_low = op.label.to_lowercase();
-                    let is_exit = ["exit", "entrance", "entry", "main", "כניסה", "יציאה"]
-                        .iter()
+                    let is_exit = "exit|entrance|entry|main|כניסה|יציאה"
+                        .split('|')
                         .any(|t| lbl_low.contains(t));
                     let (mut has_service, mut has_main_room) = (false, false);
                     for sp in doc.building.spaces.values() {

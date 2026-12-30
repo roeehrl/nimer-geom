@@ -426,22 +426,15 @@ pub fn reconstruct_building(
             continue;
         }
 
-        let op_kind = if layer_lower.contains("door")
-            || layer_lower.contains("דלת")
-            || layer_lower.starts_with("a-door")
-            || lower.contains("door")
-            || lower.contains("דלת")
+        let op_kind = if contains_token(&layer_lower, "door|דלת|a-door")
+            || contains_token(&lower, "door|דלת")
             || (lower.starts_with('d')
                 && lower.len() <= 4
                 && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
         {
             Some(OpeningKind::Door)
-        } else if layer_lower.contains("win")
-            || layer_lower.contains("חלון")
-            || layer_lower.starts_with("a-win")
-            || layer_lower.starts_with("a-glaz")
-            || lower.contains("win")
-            || lower.contains("חלון")
+        } else if contains_token(&layer_lower, "win|חלון|a-win|a-glaz")
+            || contains_token(&lower, "win|חלון")
             || (lower.starts_with('w')
                 && lower.len() <= 4
                 && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
@@ -795,78 +788,17 @@ fn is_explicit_wall_layer(ln_lower: &str) -> bool {
     ln_lower == "w"
         || ln_lower.starts_with("w-")
         || ln_lower.starts_with("w_")
-        || ln_lower.contains("wall")
-        || ln_lower.contains("קיר")
-        || ln_lower.contains("a-conc")
-        || ln_lower.contains("a-block")
-        || ln_lower.contains("conc")
-        || ln_lower.contains("בטון")
-        || ln_lower.contains("בלוק")
-        || ln_lower.contains("ממד")
-        || ln_lower.contains("mamad")
-        || ln_lower.contains("100d")
+        || contains_token(
+            ln_lower,
+            "wall|קיר|a-conc|a-block|conc|בטון|בלוק|ממד|mamad|100d",
+        )
 }
 
 fn is_excluded_non_wall_layer(ln_lower: &str) -> bool {
-    const EXCLUDE: &[&str] = &[
-        "dim",
-        "מידות",
-        "text",
-        "טקסט",
-        "anno",
-        "note",
-        "furn",
-        "ריהוט",
-        "sanit",
-        "סניטר",
-        "kitch",
-        "מטבח",
-        "door",
-        "דלת",
-        "win",
-        "חלון",
-        "glaz",
-        "open",
-        "פתח",
-        "maake",
-        "מעקה",
-        "rail",
-        "rizuf",
-        "ריצוף",
-        "tile",
-        "area",
-        "שטח",
-        "m2",
-        "m3",
-        "m4",
-        "drain",
-        "ניקוז",
-        "inst",
-        "plumb",
-        "elec",
-        "חשמל",
-        "hu",
-        "hvac",
-        "מיזוג",
-        "gas",
-        "גז",
-        "hatch",
-        "הריסה",
-        "demo",
-        "grid",
-        "axis",
-        "ציר",
-        "symb",
-        "border",
-        "title",
-        "defpoints",
-        "user",
-        "hid",
-        "סקיצה",
-        "garbich",
-        "xref",
-    ];
-    EXCLUDE.iter().any(|tok| ln_lower.contains(tok))
+    contains_token(
+        ln_lower,
+        "dim|מידות|text|טקסט|anno|note|furn|ריהוט|sanit|סניטר|kitch|מטבח|door|דלת|win|חלון|glaz|open|פתח|maake|מעקה|rail|rizuf|ריצוף|tile|area|שטח|m2|m3|m4|drain|ניקוז|inst|plumb|elec|חשמל|hu|hvac|מיזוג|gas|גז|hatch|הריסה|demo|grid|axis|ציר|symb|border|title|defpoints|user|hid|סקיצה|garbich|xref",
+    )
 }
 
 fn parse_trailing_width_cm(name: &str) -> Option<f64> {
@@ -921,89 +853,67 @@ fn classify_fixture_block(
     d_m: f64,
     sub_blocks: &[String],
 ) -> Option<&'static str> {
-    if lower.contains("kolav") || lower.contains("קולב") {
+    if contains_token(lower, "kolav|קולב") {
         return None;
     }
-    if sub_blocks
-        .iter()
-        .any(|s| s.contains("kolav") || s.contains("קולב"))
-        || lower.contains("wardrobe")
-        || lower.contains("closet")
-        || lower.contains("ארון")
+    if sub_blocks.iter().any(|s| contains_token(s, "kolav|קולב"))
+        || contains_token(lower, "wardrobe|closet|ארון")
     {
         return Some("wardrobe");
     }
-    if lower.contains("bed") || lower.contains("מיטה") {
+    if contains_token(lower, "bed|מיטה") {
         return if w_m.min(d_m) >= 1.25 {
             Some("bed_double")
         } else {
             Some("bed_single")
         };
     }
-    if lower.contains("sofa") || lower.contains("couch") || lower.contains("ספה") {
+    if contains_token(lower, "sofa|couch|ספה") {
         return Some("sofa");
     }
-    if lower.contains("armchair") || lower.contains("כורסא") {
+    if contains_token(lower, "armchair|כורסא") {
         return Some("armchair");
     }
-    if lower.contains("plasma")
-        || lower.contains("פלסמה")
-        || lower.contains("פלזמה")
-        || lower.contains("מסך")
-        || lower.contains("טלוויזיה")
-        || lower.contains("screen")
-        || lower == "tv"
-        || lower.starts_with("tv-")
-        || lower.starts_with("tv_")
+    if contains_token(lower, "plasma|פלסמה|פלזמה|מסך|טלוויזיה|screen|tv-|tv_") || lower == "tv"
     {
         return Some("tv");
     }
-    if lower.contains("refrigerator") || lower.contains("fridge") || lower.contains("מקרר") {
+    if contains_token(lower, "refrigerator|fridge|מקרר") {
         return Some("refrigerator");
     }
-    if lower.contains("stove")
-        || lower.contains("cooktop")
-        || lower.contains("oven")
-        || lower.contains("כיריים")
-        || lower.contains("תנור")
-    {
+    if contains_token(lower, "stove|cooktop|oven|כיריים|תנור") {
         return Some("stove");
     }
-    if lower.contains("מטבח") || lower.contains("kitch") {
+    if contains_token(lower, "מטבח|kitch") {
         return if w_m.max(d_m) <= 1.0 {
             Some("kitchen_sink")
         } else {
             Some("kitchen_counter")
         };
     }
-    if lower.contains("table") || lower.contains("שולחן") || lower.contains("t120") {
+    if contains_token(lower, "table|שולחן|t120") {
         return if w_m.max(d_m) <= 1.15 && w_m.min(d_m) <= 0.72 {
             Some("coffee_table")
         } else {
             Some("dining_table")
         };
     }
-    if lower.contains("desk") || lower.contains("מכתבה") {
+    if contains_token(lower, "desk|מכתבה") {
         return Some("desk");
     }
-    if lower.contains("wc") || lower.contains("toilet") || lower.contains("אסלה") {
+    if contains_token(lower, "wc|toilet|אסלה") {
         return Some("wc");
     }
-    if lower.contains("shower") || lower.contains("מקלחת") {
+    if contains_token(lower, "shower|מקלחת") {
         return Some("shower");
     }
-    if lower.contains("bath") || lower.contains("tub") || lower.contains("אמבט") {
+    if contains_token(lower, "bath|tub|אמבט") {
         return Some("bath");
     }
-    if lower.contains("washer")
-        || lower.contains("washing")
-        || lower.contains("כביסה")
-        || lower.contains("מ_א_")
-        || lower.contains("מ.כ")
-    {
+    if contains_token(lower, "washer|washing|כביסה|מ_א_|מ.כ") {
         return Some("washer");
     }
-    if lower.contains("basin") || lower.contains("sink") || lower.contains("כיור") {
+    if contains_token(lower, "basin|sink|כיור") {
         return if w_m.max(d_m) >= 0.72 {
             Some("vanity_sink")
         } else {
@@ -1011,7 +921,7 @@ fn classify_fixture_block(
         };
     }
     // Anonymous `*U*` blocks on known fixture/furniture layers
-    if layer_lower.contains("sanit") || layer_lower.contains("סניטר") {
+    if contains_token(layer_lower, "sanit|סניטר") {
         let hi = w_m.max(d_m);
         let lo = w_m.min(d_m);
         if hi >= 1.60 && (0.45..=1.0).contains(&lo) {
@@ -1024,7 +934,7 @@ fn classify_fixture_block(
             return Some("shower");
         }
     }
-    if layer_lower.contains("furn") || layer_lower.contains("ריהוט") {
+    if contains_token(layer_lower, "furn|ריהוט") {
         let hi = w_m.max(d_m);
         let lo = w_m.min(d_m);
         if (1.20..=3.20).contains(&hi) && (0.48..=0.72).contains(&lo) {
@@ -1041,141 +951,71 @@ fn classify_fixture_block(
 }
 
 #[inline(never)]
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| haystack.contains(n))
+fn contains_token(haystack: &str, pipe_list: &str) -> bool {
+    pipe_list.split('|').any(|n| haystack.contains(n))
 }
 
 pub fn classify_room_name_and_fixtures(
     name: &str,
     fixtures: &[String],
 ) -> (String, Option<String>) {
-    const NOTE_TOKENS: &[&str] = &["לפחות", "ס\"מ נטו", "ס״מ נטו", "משטח אזהרה", "%%"];
-    const CORRIDOR_TOKENS: &[&str] = &[
-        "פרוזדור",
-        "מסדרון",
-        "מבואה",
-        "מבואת",
-        "corridor",
-        "hall",
-        "foyer",
-    ];
-    const SHELTER_TOKENS: &[&str] = &[
-        "ממ\"ד", "ממ״ד", "ממד", "ממ\"מ", "ממ״מ", "ממ\"ק", "ממ״ק", "מקלט", "mamad", "shelter",
-    ];
-    const SHAFT_TOKENS: &[&str] = &["פיר", "מעלית", "מעליות", "shaft", "lift", "elevator"];
-    const STAIR_TOKENS: &[&str] = &["מדרגות", "stair"];
-    const WC_TOKENS: &[&str] = &[
-        "שירותים",
-        "שרותים",
-        "שירותי",
-        "שרותי",
-        "בית שימוש",
-        "ש. אורחים",
-        "ש' אורחים",
-        "ש.אורחים",
-        "ש.א.",
-        "toilet",
-    ];
-    const SHOWER_TOKENS: &[&str] = &["מקלחת", "shower"];
-    const BATH_TOKENS: &[&str] = &["אמבט", "רחצה", "bath"];
-    const KITCHEN_TOKENS: &[&str] = &["מטבח", "kitchen"];
-    const BALCONY_TOKENS: &[&str] = &["מרפסת", "balcony"];
-    const STORAGE_TOKENS: &[&str] = &[
-        "מחסן",
-        "אשכול מחסנים",
-        "ארונות",
-        "מזווה",
-        "בוידעם",
-        "אחסון",
-        "איחסון",
-        "אחסנה",
-        "storage",
-        "pantry",
-    ];
-    const SERVICE_TOKENS: &[&str] = &[
-        "מגופים",
-        "מכונות",
-        "תקשורת",
-        "משאבות",
-        "חשמל",
-        "אשפה",
-        "מיחזור",
-        "ספרינקלרים",
-        "מתזים",
-        "מז\"ח",
-        "מז״ח",
-        "מפוחים",
-        "חלל טכני",
-        "חדר טכני",
-        "ח.טכני",
-        "ח. טכני",
-        "מ.א.",
-        "technical",
-        "בור חלחול",
-        "חלחול",
-        "בור ספיגה",
-        "בור שומן",
-        "שצ\"פ",
-        "שצ״פ",
-        "שצפ",
-        "שפ\"פ",
-        "שפ״פ",
-        "גינה",
-        "חצר",
-        "רחבה",
-        "מסתור",
-        "מיסתור",
-    ];
-    const HABITABLE_TOKENS: &[&str] = &[
-        "שינה",
-        "סלון",
-        "מגורים",
-        "ילדים",
-        "הורים",
-        "אורחים",
-        "bedroom",
-        "living",
-    ];
-
     let low = name.trim().to_lowercase();
     // Reject callout, dimension, and DXF formatting notes so they never become room kinds.
-    if contains_any(&low, NOTE_TOKENS) {
+    if contains_token(&low, "לפחות|ס\"מ נטו|ס״מ נטו|משטח אזהרה|%%") {
         return ("unknown".into(), None);
     }
 
-    let is_corridor = contains_any(&low, CORRIDOR_TOKENS);
-    let is_wc = contains_any(&low, WC_TOKENS)
-        || low
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| tok == "wc");
+    let is_corridor = contains_token(&low, "פרוזדור|מסדרון|מבואה|מבואת|corridor|hall|foyer");
+    let is_wc = contains_token(
+        &low,
+        "שירותים|שרותים|שירותי|שרותי|בית שימוש|ש. אורחים|ש' אורחים|ש.אורחים|ש.א.|toilet",
+    ) || low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "wc");
     let is_roof = low
         .split(|c: char| !c.is_alphanumeric())
         .any(|tok| matches!(tok, "גג" | "לגג" | "בגג" | "הגג"));
 
     // Functional room nouns always take precedence over person qualifiers (הורים/ילדים/אורחים).
-    let kind = if !is_corridor && contains_any(&low, SHELTER_TOKENS) {
+    let kind = if !is_corridor
+        && contains_token(
+            &low,
+            "ממ\"ד|ממ״ד|ממד|ממ\"מ|ממ״מ|ממ\"ק|ממ״ק|מקלט|mamad|shelter",
+        )
+    {
         "shelter"
-    } else if contains_any(&low, SHAFT_TOKENS) {
+    } else if contains_token(&low, "פיר|מעלית|מעליות|shaft|lift|elevator") {
         "shaft"
-    } else if contains_any(&low, STAIR_TOKENS) {
+    } else if contains_token(&low, "מדרגות|stair") {
         "stair"
     } else if is_wc {
         "toilet"
-    } else if contains_any(&low, SHOWER_TOKENS) {
+    } else if contains_token(&low, "מקלחת|shower") {
         "shower"
-    } else if contains_any(&low, BATH_TOKENS) {
+    } else if contains_token(&low, "אמבט|רחצה|bath") {
         "bathroom"
-    } else if contains_any(&low, KITCHEN_TOKENS) {
+    } else if contains_token(&low, "מטבח|kitchen") {
         "kitchen"
     } else if is_corridor {
         "corridor"
-    } else if contains_any(&low, BALCONY_TOKENS) {
+    } else if contains_token(&low, "מרפסת|balcony") {
         "balcony"
-    } else if contains_any(&low, STORAGE_TOKENS) {
+    } else if contains_token(
+        &low,
+        "מחסן|אשכול מחסנים|ארונות|מזווה|בוידעם|אחסון|איחסון|אחסנה|storage|pantry",
+    ) {
         "storage"
-    } else if contains_any(&low, SERVICE_TOKENS) || is_roof {
+    } else if is_roof
+        || contains_token(
+            &low,
+            "מגופים|מכונות|תקשורת|משאבות|חשמל|אשפה|מיחזור|ספרינקלרים|מתזים|מז\"ח|מז״ח|מפוחים|חלל טכני|חדר טכני|ח.טכני|ח. טכני|מ.א.|technical|בור חלחול|חלחול|בור ספיגה|בור שומן|שצ\"פ|שצ״פ|שצפ|שפ\"פ|שפ״פ|גינה|חצר|רחבה|מסתור|מיסתור",
+        )
+    {
         "service"
-    } else if contains_any(&low, HABITABLE_TOKENS) {
+    } else if contains_token(
+        &low,
+        "שינה|סלון|מגורים|ילדים|הורים|אורחים|bedroom|living",
+    ) {
         "habitable"
     } else if fixtures.iter().any(|f| f == "shower" || f == "bath") {
         "bathroom"
