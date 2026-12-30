@@ -31,12 +31,16 @@ pub struct MoveInterval {
 }
 
 pub fn default_room_minimums(use_kind: &str) -> (f64, f64) {
+    // Official Israeli Planning & Building / Home Front Command minimums:
+    // habitable 2.04(a)(1), shelter IL-OREF-M02 / reg. 198(b), bathroom 2.04(a)(5),
+    // toilet 2.04(a)(6), shower 2.04(a)(10), kitchen 2.04(a)(9), corridor 3.2.12.5.
     match use_kind {
         "habitable" => (8.0, 2.60),
-        "shelter" => (9.0, 2.60),
+        "shelter" => (9.0, 1.60),
         "corridor" => (0.0, 0.90),
-        "bathroom" => (2.5, 1.40),
-        "toilet" => (1.1, 0.85),
+        "bathroom" => (2.5, 1.45),
+        "toilet" => (1.1, 0.80),
+        "shower" => (1.8, 0.90),
         "kitchen" => (5.0, 1.70),
         _ => (0.0, 0.0),
     }
@@ -1246,5 +1250,23 @@ pub fn validate_five_gates(
 impl LiveFinding {
     fn kind_is_determinable(&self) -> bool {
         self.severity != "unchecked"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_room_minimums;
+
+    #[test]
+    fn default_room_minimums_match_israeli_regulations() {
+        assert_eq!(default_room_minimums("habitable"), (8.0, 2.60));
+        assert_eq!(default_room_minimums("shelter"), (9.0, 1.60));
+        assert_eq!(default_room_minimums("corridor"), (0.0, 0.90));
+        assert_eq!(default_room_minimums("bathroom"), (2.5, 1.45));
+        assert_eq!(default_room_minimums("toilet"), (1.1, 0.80));
+        assert_eq!(default_room_minimums("shower"), (1.8, 0.90));
+        assert_eq!(default_room_minimums("kitchen"), (5.0, 1.70));
+        assert_eq!(default_room_minimums("service"), (0.0, 0.0));
+        assert_eq!(default_room_minimums("unknown"), (0.0, 0.0));
     }
 }

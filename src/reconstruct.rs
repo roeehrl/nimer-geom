@@ -659,10 +659,7 @@ pub fn reconstruct_building(
             }
         }
 
-        let (mut use_kind, wet_kind) = classify_room_name_and_fixtures(&room_name, &room_fixtures);
-        if use_kind == "unknown" && face.area >= 7.5 {
-            use_kind = "habitable".into();
-        }
+        let (use_kind, wet_kind) = classify_room_name_and_fixtures(&room_name, &room_fixtures);
 
         doc.building.spaces.insert(
             sid.clone(),
@@ -1047,17 +1044,103 @@ pub fn classify_room_name_and_fixtures(
     name: &str,
     fixtures: &[String],
 ) -> (String, Option<String>) {
-    let low = name.to_lowercase();
-    let kind = if low.contains("ממ\"ד")
-        || low.contains("ממ״ד")
-        || low.contains("ממד")
-        || low.contains("מקלט")
-        || low.contains("mamad")
-        || low.contains("shelter")
+    let low = name.trim().to_lowercase();
+    // Reject callout, dimension, and DXF formatting notes so they never become room kinds.
+    if low.contains("לפחות")
+        || low.contains("ס\"מ נטו")
+        || low.contains("ס״מ נטו")
+        || low.contains("משטח אזהרה")
+        || low.contains("%%")
     {
+        return ("unknown".into(), None);
+    }
+
+    let is_corridor_or_foyer = low.contains("פרוזדור")
+        || low.contains("מסדרון")
+        || low.contains("מבואה")
+        || low.contains("מבואת")
+        || low.contains("corridor")
+        || low.contains("hall")
+        || low.contains("foyer");
+
+    let is_shelter = !is_corridor_or_foyer
+        && (low.contains("ממ\"ד")
+            || low.contains("ממ״ד")
+            || low.contains("ממד")
+            || low.contains("ממ\"מ")
+            || low.contains("ממ״מ")
+            || low.contains("ממ\"ק")
+            || low.contains("ממ״ק")
+            || low.contains("מקלט")
+            || low.contains("mamad")
+            || low.contains("shelter"));
+
+    let is_wc = low.contains("שירותים")
+        || low.contains("שרותים")
+        || low.contains("שירותי")
+        || low.contains("שרותי")
+        || low.contains("בית שימוש")
+        || low.contains("ש. אורחים")
+        || low.contains("ש' אורחים")
+        || low.contains("ש.אורחים")
+        || low.contains("ש.א.")
+        || low.contains("toilet")
+        || low.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "wc");
+
+    let is_storage = low.contains("מחסן")
+        || low.contains("אשכול מחסנים")
+        || low.contains("ארונות")
+        || low.contains("מזווה")
+        || low.contains("בוידעם")
+        || low.contains("אחסון")
+        || low.contains("איחסון")
+        || low.contains("אחסנה")
+        || low.contains("storage")
+        || low.contains("pantry");
+
+    let is_technical = low.contains("מגופים")
+        || low.contains("מכונות")
+        || low.contains("תקשורת")
+        || low.contains("משאבות")
+        || low.contains("חשמל")
+        || low.contains("אשפה")
+        || low.contains("מיחזור")
+        || low.contains("ספרינקלרים")
+        || low.contains("מתזים")
+        || low.contains("מז\"ח")
+        || low.contains("מז״ח")
+        || low.contains("מפוחים")
+        || low.contains("חלל טכני")
+        || low.contains("חדר טכני")
+        || low.contains("ח.טכני")
+        || low.contains("ח. טכני")
+        || low.contains("מ.א.")
+        || low.contains("technical");
+
+    let is_outdoor = low.contains("בור חלחול")
+        || low.contains("חלחול")
+        || low.contains("בור ספיגה")
+        || low.contains("בור שומן")
+        || low.contains("שצ\"פ")
+        || low.contains("שצ״פ")
+        || low.contains("שצפ")
+        || low.contains("שפ\"פ")
+        || low.contains("שפ״פ")
+        || low.contains("גינה")
+        || low.contains("חצר")
+        || low.contains("רחבה")
+        || low.contains("מסתור")
+        || low.contains("מיסתור")
+        || low.split(|c: char| !c.is_alphanumeric())
+            .any(|tok| matches!(tok, "גג" | "לגג" | "בגג" | "הגג"));
+
+    // Functional room nouns always take precedence over person qualifiers (הורים/ילדים/אורחים).
+    let kind = if is_shelter {
         "shelter"
     } else if low.contains("פיר")
         || low.contains("מעלית")
+        || low.contains("מעליות")
         || low.contains("shaft")
         || low.contains("lift")
         || low.contains("elevator")
@@ -1065,11 +1148,7 @@ pub fn classify_room_name_and_fixtures(
         "shaft"
     } else if low.contains("מדרגות") || low.contains("stair") {
         "stair"
-    } else if low.contains("שירותים")
-        || low.contains("שרותים")
-        || low.contains("toilet")
-        || low == "wc"
-    {
+    } else if is_wc {
         "toilet"
     } else if low.contains("מקלחת") || low.contains("shower") {
         "shower"
@@ -1077,22 +1156,20 @@ pub fn classify_room_name_and_fixtures(
         "bathroom"
     } else if low.contains("מטבח") || low.contains("kitchen") {
         "kitchen"
-    } else if low.contains("פרוזדור")
-        || low.contains("מסדרון")
-        || low.contains("מבואה")
-        || low.contains("corridor")
-        || low.contains("hall")
-    {
+    } else if is_corridor_or_foyer {
         "corridor"
     } else if low.contains("מרפסת") || low.contains("balcony") {
         "balcony"
-    } else if low.contains("מחסן") || low.contains("ארונות") || low.contains("storage") {
+    } else if is_storage {
         "storage"
+    } else if is_technical || is_outdoor {
+        "service"
     } else if low.contains("שינה")
         || low.contains("סלון")
         || low.contains("מגורים")
         || low.contains("ילדים")
         || low.contains("הורים")
+        || low.contains("אורחים")
         || low.contains("bedroom")
         || low.contains("living")
     {
@@ -1738,4 +1815,124 @@ pub fn judge_wall(
         thin_evidence_note,
         movable_by_assistant: movable,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_room_name_and_fixtures;
+
+    #[test]
+    fn classify_hebrew_technical_site_storage_wc_and_notes() {
+        // Callout / dimension / format notes are rejected.
+        for note in [
+            "לפחות 80 ס\"מ נטו",
+            "רוחב 90 ס״מ נטו",
+            "משטח אזהרה",
+            "%%Uממ\"ד",
+        ] {
+            assert_eq!(
+                classify_room_name_and_fixtures(note, &[]),
+                ("unknown".into(), None),
+                "note should be rejected: {note}"
+            );
+        }
+
+        // Shelter foyer is corridor, not shelter.
+        assert_eq!(
+            classify_room_name_and_fixtures("מבואת ממ\"ד", &[]),
+            ("corridor".into(), None)
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("מבואת ממ״ד", &[]),
+            ("corridor".into(), None)
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("ממ\"ד", &[]),
+            ("shelter".into(), None)
+        );
+
+        // Functional nouns take precedence over person qualifiers.
+        assert_eq!(
+            classify_room_name_and_fixtures("ש. אורחים", &[]),
+            ("toilet".into(), Some("wc".into()))
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("ש' אורחים", &[]),
+            ("toilet".into(), Some("wc".into()))
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("ש.א.", &[]),
+            ("toilet".into(), Some("wc".into()))
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("מקלחת הורים", &[]),
+            ("shower".into(), Some("bath".into()))
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("חדר ארונות הורים", &[]),
+            ("storage".into(), None)
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("חדר ילדים", &[]),
+            ("habitable".into(), None)
+        );
+
+        // Storage.
+        for label in ["מזווה", "אשכול מחסנים", "בוידעם", "אחסון", "איחסון"] {
+            assert_eq!(
+                classify_room_name_and_fixtures(label, &[]),
+                ("storage".into(), None),
+                "expected storage for {label}"
+            );
+        }
+
+        // Technical / MEP & outdoor / site.
+        for label in [
+            "חדר מגופים",
+            "חדר מכונות",
+            "ארון תקשורת",
+            "חדר משאבות",
+            "חדר חשמל",
+            "חדר אשפה",
+            "חדר מיחזור",
+            "חדר ספרינקלרים",
+            "חדר מתזים",
+            "מז\"ח",
+            "מז״ח",
+            "חדר מפוחים",
+            "חלל טכני",
+            "מ.א.",
+            "בור חלחול",
+            "חלחול",
+            "בור ספיגה",
+            "בור שומן",
+            "שצ\"פ",
+            "שצ״פ",
+            "שצפ",
+            "שפ\"פ",
+            "שפ״פ",
+            "גינה",
+            "חצר",
+            "רחבה",
+            "מסתור כביסה",
+            "מיסתור",
+            "גג",
+        ] {
+            assert_eq!(
+                classify_room_name_and_fixtures(label, &[]),
+                ("service".into(), None),
+                "expected service for {label}"
+            );
+        }
+
+        // Unnamed room stays unknown even when large.
+        assert_eq!(
+            classify_room_name_and_fixtures("חדר 1", &[]),
+            ("unknown".into(), None)
+        );
+        assert_eq!(
+            classify_room_name_and_fixtures("showcase", &[]),
+            ("unknown".into(), None)
+        );
+    }
 }

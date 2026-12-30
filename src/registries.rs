@@ -831,14 +831,58 @@ impl CheckRegistry {
                     if op.kind != OpeningKind::Door {
                         continue;
                     }
-                    let req = if op.blast { 0.80 } else { 0.75 };
+                    let lbl_low = op.label.to_lowercase();
+                    let is_exit = lbl_low.contains("exit")
+                        || lbl_low.contains("entrance")
+                        || lbl_low.contains("entry")
+                        || lbl_low.contains("main")
+                        || lbl_low.contains("כניסה")
+                        || lbl_low.contains("יציאה");
+                    let adj_uses: Vec<&str> = doc
+                        .building
+                        .spaces
+                        .values()
+                        .filter(|sp| sp.boundary.iter().any(|e| e.wall == op.host))
+                        .map(|sp| sp.use_kind.value.as_str())
+                        .collect();
+                    let has_service = adj_uses.iter().any(|u| {
+                        matches!(*u, "storage" | "service" | "technical" | "shaft" | "outdoor")
+                    });
+                    let has_main_room = adj_uses.iter().any(|u| {
+                        matches!(
+                            *u,
+                            "habitable"
+                                | "shelter"
+                                | "kitchen"
+                                | "toilet"
+                                | "bathroom"
+                                | "shower"
+                                | "unknown"
+                        )
+                    });
+                    // IL-CD-204(b): blast door clear width >= 0.70 m (max 0.80 m).
+                    // IL-P-3.2.1.3: exit door >= 0.80 m, habitable/WC >= 0.70 m, service >= 0.60 m.
+                    let req = if op.blast {
+                        0.70
+                    } else if is_exit {
+                        0.80
+                    } else if has_service && !has_main_room {
+                        0.60
+                    } else {
+                        0.70
+                    };
+                    let clause = if op.blast {
+                        "הג״א 204(ב)"
+                    } else {
+                        "ת״ש 3.2.1.3"
+                    };
                     match &op.clear_width {
                         Some(cw) => {
                             if cw.value + 1.0e-6 < req {
                                 out.push(LiveFinding {
                                     check_id: "check.door_clear_width".into(),
                                     key: format!("door_clear_width:{}", op.label),
-                                    clause: "ת״ש 3.2.1.3".into(),
+                                    clause: clause.into(),
                                     severity: "fail".into(),
                                     entity_id: op.id.clone(),
                                     measured: Some(cw.value),
@@ -859,11 +903,12 @@ impl CheckRegistry {
                         }
                         None => {
                             // Clear width is never equated to nominal width without evidence!
-                            if op.width.value < req + 0.08 {
+                            // Standard frame allowance is ~10-12 cm, so warn when nominal width < req + 0.12.
+                            if op.width.value < req + 0.12 {
                                 out.push(LiveFinding {
                                     check_id: "check.door_clear_width".into(),
                                     key: format!("door_clear_width_unknown:{}", op.label),
-                                    clause: "ת״ש 3.2.1.3".into(),
+                                    clause: clause.into(),
                                     severity: "gap".into(),
                                     entity_id: op.id.clone(),
                                     measured: None,
@@ -905,15 +950,7 @@ impl CheckRegistry {
             evaluate: |doc| {
                 let mut out = Vec::new();
                 for sp in doc.building.spaces.values() {
-                    let (min_area, min_w) = match sp.use_kind.value.as_str() {
-                        "habitable" => (8.0, 2.60),
-                        "shelter" => (9.0, 2.60),
-                        "corridor" => (0.0, 0.90),
-                        "bathroom" => (2.5, 1.40),
-                        "toilet" => (1.1, 0.85),
-                        "kitchen" => (5.0, 1.70),
-                        _ => (0.0, 0.0),
-                    };
+                    let (min_area, min_w) = crate::solver::default_room_minimums(&sp.use_kind.value);
                     if min_area > 0.0 && sp.area_m2 + 1.0e-4 < min_area {
                         out.push(LiveFinding {
                             check_id: "check.space_minimums".into(),
@@ -4819,4 +4856,138 @@ fn exec_boolean(
             ..Default::default()
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Units;
+
+    #[test]
+    fn door_and_space_checks_follow_israeli_minimums() {
+        let regs = CheckRegistry::new_with_builtins();
+        let mut doc = CanonicalDocument::new(Units::M);
+        doc.building.storeys.insert(
+            "F0".into(),
+            Storey {
+                id: "F0".into(),
+                name: BilingualText::new("קומה 0", "Floor 0"),
+                order: 0,
+                elevation: Val::from_drawing(0.0),
+                floor_to_floor: Val::from_drawing(2.8),
+                plan_transform: crate::math::Transform2::identity(),
+                heights_confirmed: true,
+            },
+        );
+        doc.building.walls.insert(
+            "W1".into(),
+            Wall {
+                id: "W1".into(),
+                label: "W1".into(),
+                storey: "F0".into(),
+                axis: vec![Curve2::Line(Line2::new(
+                    Point2::new(0.0, 0.0),
+                    Point2::new(5.0, 0.0),
+                ))],
+                thickness: Val::from_drawing(0.2),
+                base: Val::from_drawing(0.0),
+                height: Val::from_drawing(2.7),
+                exterior: Val::from_drawing(true),
+                role: Val::from_drawing(WallRole::Partition),
+                joins: Vec::new(),
+                refs: Vec::new(),
+                lock: None,
+            },
+        );
+        doc.building.walls.insert(
+            "W_SVC".into(),
+            Wall {
+                id: "W_SVC".into(),
+                label: "W_SVC".into(),
+                storey: "F0".into(),
+                axis: vec![Curve2::Line(Line2::new(
+                    Point2::new(0.0, 2.0),
+                    Point2::new(3.0, 2.0),
+                ))],
+                thickness: Val::from_drawing(0.1),
+                base: Val::from_drawing(0.0),
+                height: Val::from_drawing(2.7),
+                exterior: Val::from_drawing(false),
+                role: Val::from_drawing(WallRole::Partition),
+                joins: Vec::new(),
+                refs: Vec::new(),
+                lock: None,
+            },
+        );
+
+        let make_door = |id: &str, label: &str, host: &str, cw: f64, blast: bool| Opening {
+            id: id.into(),
+            label: label.into(),
+            storey: "F0".into(),
+            host: host.into(),
+            offset: 1.0,
+            kind: OpeningKind::Door,
+            width: Val::from_drawing(cw + 0.1),
+            clear_width: Some(Val::from_drawing(cw)),
+            height: Val::from_drawing(2.1),
+            sill: Val::from_drawing(0.0),
+            swing: None,
+            blast,
+            derived_center: Point2::new(1.0, 0.0),
+            derived_rotation_deg: 0.0,
+            refs: Vec::new(),
+            lock: None,
+        };
+        // Blast door at 0.70 passes (min 0.70). Exit door at 0.75 fails (min 0.80).
+        // Habitable/default door at 0.70 passes. Service door at 0.60 passes.
+        doc.building.openings.insert("D_BLAST".into(), make_door("D_BLAST", "F0-D01", "W1", 0.70, true));
+        doc.building.openings.insert("D_EXIT".into(), make_door("D_EXIT", "דלת כניסה", "W1", 0.75, false));
+        doc.building.openings.insert("D_HAB".into(), make_door("D_HAB", "F0-D02", "W1", 0.70, false));
+        doc.building.openings.insert("D_SVC".into(), make_door("D_SVC", "F0-D03", "W_SVC", 0.60, false));
+
+        let make_space = |id: &str, use_kind: &str, area: f64, width: f64, wall: Option<&str>| Space {
+            id: id.into(),
+            label: id.into(),
+            storey: "F0".into(),
+            name: id.into(),
+            boundary: wall
+                .map(|w| {
+                    vec![crate::document::SpaceBoundaryEdge {
+                        wall: w.into(),
+                        side: crate::document::WallSide::Left,
+                    }]
+                })
+                .unwrap_or_default(),
+            polygon: vec![
+                Point2::new(0.0, 0.0),
+                Point2::new(width, 0.0),
+                Point2::new(width, area / width.max(0.1)),
+                Point2::new(0.0, area / width.max(0.1)),
+            ],
+            area_m2: area,
+            min_width_m: width,
+            use_kind: Val::from_drawing(use_kind.into()),
+            wet_kind: None,
+            mech_vent: false,
+            ceiling: Val::from_drawing(2.6),
+            stated_area: None,
+            refs: Vec::new(),
+            lock: None,
+        };
+        doc.building.spaces.insert("SP_SHL".into(), make_space("SP_SHL", "shelter", 9.0, 1.60, None));
+        doc.building.spaces.insert("SP_BTH".into(), make_space("SP_BTH", "bathroom", 2.5, 1.42, None));
+        doc.building.spaces.insert("SP_WC".into(), make_space("SP_WC", "toilet", 1.1, 0.80, None));
+        doc.building.spaces.insert("SP_SHW".into(), make_space("SP_SHW", "shower", 1.8, 0.88, None));
+        doc.building.spaces.insert("SP_SVC".into(), make_space("SP_SVC", "storage", 2.0, 1.0, Some("W_SVC")));
+
+        let findings = regs.run_all(&doc);
+        assert!(!findings.iter().any(|f| f.entity_id == "D_BLAST"));
+        assert!(findings.iter().any(|f| f.entity_id == "D_EXIT" && f.required == Some(0.80)));
+        assert!(!findings.iter().any(|f| f.entity_id == "D_HAB"));
+        assert!(!findings.iter().any(|f| f.entity_id == "D_SVC"));
+        assert!(!findings.iter().any(|f| f.entity_id == "SP_SHL"));
+        assert!(findings.iter().any(|f| f.entity_id == "SP_BTH" && f.required == Some(1.45)));
+        assert!(!findings.iter().any(|f| f.entity_id == "SP_WC"));
+        assert!(findings.iter().any(|f| f.entity_id == "SP_SHW" && f.required == Some(0.90)));
+    }
 }
