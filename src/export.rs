@@ -774,12 +774,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 "mat_furn_wood",
             );
         }
-        "coffee_table" | "dining_table" => {
-            let h = if fx.kind == "coffee_table" {
-                0.42
-            } else {
-                0.75
-            };
+        "coffee_table" => {
             add_oriented_box(
                 &mut fs,
                 c,
@@ -788,8 +783,8 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 hw,
                 -hd,
                 hd,
-                elev + h - 0.04,
-                elev + h,
+                elev + 0.38,
+                elev + 0.42,
                 "mat_furn_wood",
             );
             add_four_legs(
@@ -800,9 +795,110 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 hd - 0.03,
                 0.055,
                 elev,
-                elev + h - 0.04,
+                elev + 0.38,
                 "mat_furn_wood",
             );
+        }
+        "dining_table" => {
+            let h = 0.75;
+            if hw.max(hd) >= 0.55 && hw.min(hd) >= 0.42 {
+                // CAD dining_table blocks encompass chairs inside (2*hw × 2*hd). Inset the
+                // tabletop along the chair sides and place tucked chairs inside the footprint
+                // so the rendered mesh adds zero AABB expansion.
+                let (long_h, short_h, table_rot) = if hw >= hd {
+                    (hw, hd, rot)
+                } else {
+                    (hd, hw, rot + 90.0)
+                };
+                let chair_band = 0.16_f64.min(short_h * 0.28);
+                let table_hd = (short_h - chair_band).max(0.24);
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    table_rot,
+                    -long_h,
+                    long_h,
+                    -table_hd,
+                    table_hd,
+                    elev + h - 0.04,
+                    elev + h,
+                    "mat_furn_wood",
+                );
+                add_four_legs(
+                    &mut fs,
+                    c,
+                    table_rot,
+                    long_h - 0.03,
+                    table_hd - 0.03,
+                    0.055,
+                    elev,
+                    elev + h - 0.04,
+                    "mat_furn_wood",
+                );
+                let n_chairs = ((2.0 * long_h / 0.58).floor() as usize).clamp(1, 4);
+                let span = 2.0 * long_h;
+                let step = span / n_chairs as f64;
+                let seat_hw = (0.20_f64).min(step * 0.42);
+                let seat_depth = 0.34_f64.min(short_h * 0.48);
+                for i in 0..n_chairs {
+                    let lx = -long_h + step * (i as f64 + 0.5);
+                    for sign in [-1.0_f64, 1.0_f64] {
+                        let outer = sign * (short_h - 0.01);
+                        let back_in = sign * (short_h - 0.05);
+                        let seat_in = sign * (short_h - 0.05 - seat_depth);
+                        let (by0, by1) = (outer.min(back_in), outer.max(back_in));
+                        let (sy0, sy1) = (back_in.min(seat_in), back_in.max(seat_in));
+                        add_oriented_box(
+                            &mut fs,
+                            c,
+                            table_rot,
+                            lx - seat_hw,
+                            lx + seat_hw,
+                            sy0,
+                            sy1,
+                            elev + 0.43,
+                            elev + 0.46,
+                            "mat_furn_fabric",
+                        );
+                        add_oriented_box(
+                            &mut fs,
+                            c,
+                            table_rot,
+                            lx - seat_hw,
+                            lx + seat_hw,
+                            by0,
+                            by1,
+                            elev + 0.46,
+                            elev + 0.84,
+                            "mat_furn_wood",
+                        );
+                    }
+                }
+            } else {
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -hw,
+                    hw,
+                    -hd,
+                    hd,
+                    elev + h - 0.04,
+                    elev + h,
+                    "mat_furn_wood",
+                );
+                add_four_legs(
+                    &mut fs,
+                    c,
+                    rot,
+                    hw - 0.03,
+                    hd - 0.03,
+                    0.055,
+                    elev,
+                    elev + h - 0.04,
+                    "mat_furn_wood",
+                );
+            }
         }
         "desk" => {
             // Tabletop and side leg panels

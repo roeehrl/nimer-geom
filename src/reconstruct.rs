@@ -515,15 +515,6 @@ pub fn reconstruct_building(
             let op_dir = opening_dir(oriented_size_m, rot_rad);
             if let Some((host_id, offset_m)) = find_closest_wall_host(doc, &storey_id, pos, op_dir)
             {
-                let nominal_w =
-                    opening_width_m(kind, &bname, &attrs, oriented_size_m, scale_xy, unit_scale);
-                // Clear width ONLY if explicitly stated in attributes!
-                let clear_w = attrs
-                    .get("CLEAR_WIDTH")
-                    .or_else(|| attrs.get("רוחב_פנוי"))
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|v| Val::from_drawing(if v > 10.0 { v * 0.01 } else { v }));
-                let blast = contains_token(&lower, "mamad|blast|הדף|ממד");
                 let is_sliding_door = kind == OpeningKind::Door
                     && (contains_token(&lower, "sliding|pocket|הזזה|כיס")
                         || contains_token(&layer_lower, "sliding|pocket|הזזה|כיס")
@@ -534,6 +525,23 @@ pub fn reconstruct_building(
                             .and_then(|v| v.as_str())
                             .map(|k| matches!(k, "sliding" | "pocket"))
                             .unwrap_or(false));
+                let nominal_w = opening_width_m(
+                    kind,
+                    &bname,
+                    &layer_lower,
+                    &attrs,
+                    oriented_size_m,
+                    scale_xy,
+                    unit_scale,
+                    is_sliding_door,
+                );
+                // Clear width ONLY if explicitly stated in attributes!
+                let clear_w = attrs
+                    .get("CLEAR_WIDTH")
+                    .or_else(|| attrs.get("רוחב_פנוי"))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|v| Val::from_drawing(if v > 10.0 { v * 0.01 } else { v }));
+                let blast = contains_token(&lower, "mamad|blast|הדף|ממד");
                 insert_hosted_opening(
                     doc,
                     &storey_id,
@@ -1248,14 +1256,17 @@ fn opening_dir(oriented_size_m: Option<[f64; 2]>, rot_rad: f64) -> Option<Vec2> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn opening_width_m(
     kind: OpeningKind,
     block_name: &str,
+    layer_lower: &str,
     attrs: &BTreeMap<String, String>,
     oriented_size_m: Option<[f64; 2]>,
     scale_xy: [f64; 2],
     unit_scale: f64,
+    is_sliding_door: bool,
 ) -> f64 {
     let raw = attrs
         .get("WIDTH")
@@ -1270,7 +1281,22 @@ fn opening_width_m(
         if kind == OpeningKind::Window {
             ow.abs().max(od.abs()).clamp(0.45, 4.50)
         } else {
-            ow.abs().min(od.abs()).clamp(0.65, 1.40)
+            let max_d = ow.abs().max(od.abs());
+            let min_d = ow.abs().min(od.abs());
+            let aspect = max_d / min_d.max(0.05);
+            let combined = format!("{} {}", block_name.to_ascii_lowercase(), layer_lower);
+            let is_pocket = contains_token(&combined, "pocket|כיס");
+            let is_double = contains_token(&combined, "double|דו|כפול");
+            if (is_pocket || (is_sliding_door && aspect >= 3.8))
+                && !is_double
+                && (1.30..=2.30).contains(&max_d)
+            {
+                (max_d * 0.52).clamp(0.68, 1.05)
+            } else if is_sliding_door || aspect >= 2.5 {
+                max_d.clamp(0.65, 2.40)
+            } else {
+                min_d.clamp(0.65, 1.40)
+            }
         }
     } else {
         (scale_xy[0].abs() * unit_scale).clamp(0.60, 2.40)
@@ -1322,13 +1348,18 @@ fn bridge_door_insert_wall_gaps_from_inserts(
         let Some(kind) = classify_opening_insert(&lower, &layer_lower) else {
             continue;
         };
+        let is_sliding_door = kind == OpeningKind::Door
+            && (contains_token(&lower, "sliding|pocket|הזזה|כיס")
+                || contains_token(&layer_lower, "sliding|pocket|הזזה|כיס"));
         let width = opening_width_m(
             kind,
             &ins.block_name,
+            &layer_lower,
             &ins.attrs,
             ins.oriented_size_m,
             ins.scale_xy,
             unit_scale,
+            is_sliding_door,
         );
         if !(0.55..=2.40).contains(&width) {
             continue;
@@ -3784,6 +3815,115 @@ mod tests {
             wc.end.x,
             wcb.start.x
         );
+    }
+
+    #[test]
+    fn pocket_and_high_aspect_sliding_door_uses_clear_leaf_width() {
+        let mut attrs = std::collections::BTreeMap::new();
+        let w_pocket = super::opening_width_m(
+            super::OpeningKind::Door,
+            "D_POCKET_SLIDE",
+            "a-door",
+            &attrs,
+            Some([1.48, 0.14]),
+            [1.0, 1.0],
+            1.0,
+            true,
+        );
+        assert!(
+            (w_pocket - 0.7696).abs() < 0.005,
+            "expected ~0.77m clear pocket door leaf, got {w_pocket}"
+        );
+        let w_track = super::opening_width_m(
+            super::OpeningKind::Door,
+            "D_SLIDE",
+            "a-door",
+            &attrs,
+            Some([1.60, 0.15]),
+            [1.0, 1.0],
+            1.0,
+            true,
+        );
+        assert!(
+            (w_track - 0.832).abs() < 0.005,
+            "expected ~0.83m clear single-track sliding door leaf, got {w_track}"
+        );
+        let w_double = super::opening_width_m(
+            super::OpeningKind::Door,
+            "D_SLIDE_DOUBLE",
+            "a-door",
+            &attrs,
+            Some([1.60, 0.15]),
+            [1.0, 1.0],
+            1.0,
+            true,
+        );
+        assert!(
+            (w_double - 1.60).abs() < 0.005,
+            "double-leaf sliding door should keep full span, got {w_double}"
+        );
+        attrs.insert("WIDTH".into(), "90".into());
+        let w_explicit = super::opening_width_m(
+            super::OpeningKind::Door,
+            "D_POCKET_SLIDE",
+            "a-door",
+            &attrs,
+            Some([1.48, 0.14]),
+            [1.0, 1.0],
+            1.0,
+            true,
+        );
+        assert!((w_explicit - 0.90).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dining_table_mesh_includes_chairs_inside_footprint() {
+        let mut doc = super::CanonicalDocument::new(crate::document::Units::M);
+        doc.building.storeys.insert(
+            "F0".into(),
+            super::Storey {
+                id: "F0".into(),
+                name: super::BilingualText::new("קרקע", "Ground"),
+                order: 0,
+                elevation: super::Val::from_drawing(0.0),
+                floor_to_floor: super::Val::from_drawing(3.0),
+                plan_transform: super::Transform2::identity(),
+                heights_confirmed: false,
+            },
+        );
+        let fid = "FX_DINING".to_string();
+        doc.building.fixtures.insert(
+            fid.clone(),
+            super::Fixture {
+                id: fid.clone(),
+                label: "DINING".into(),
+                storey: "F0".into(),
+                kind: "dining_table".into(),
+                room: None,
+                position: super::Point2::new(3.0, 2.0),
+                rotation_deg: 0.0,
+                width_m: 1.80,
+                depth_m: 1.20,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        let dl = crate::export::compile_display_list(&doc);
+        let meta = dl
+            .elements
+            .iter()
+            .find(|e| e.entity_id == fid)
+            .expect("dining table in display list");
+        assert!(meta.bbox.min[0] >= 2.09 && meta.bbox.max[0] <= 3.91);
+        assert!(meta.bbox.min[1] >= 1.39 && meta.bbox.max[1] <= 2.61);
+        assert!((meta.bbox.max[2] - 0.84).abs() < 0.01);
+        let fabric_indices: usize = dl
+            .batches_3d
+            .iter()
+            .filter(|b| b.material_id == "mat_furn_fabric")
+            .map(|b| b.indices_u32.len())
+            .sum();
+        assert!(fabric_indices > 0, "expected chair seat cushions");
     }
 
     #[test]

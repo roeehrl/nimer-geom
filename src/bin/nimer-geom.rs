@@ -391,6 +391,6 @@ fn print_usage() {
            validate-gates        Run the 5 deterministic proposal compliance & preservation gates\n\
            registries         Inspect all 6 extensible registries and built-in commands/checks\n\
            generate-bindings  Generate TypeScript and Python canonical schema definitions",
-        nimer_geom::document::ENGINE_VERSION
+        env!("CARGO_PKG_VERSION")
     );
 }
