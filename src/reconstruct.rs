@@ -393,7 +393,9 @@ pub fn reconstruct_building(
         !dup_of_structural
     });
 
-    // 3. Bridge collinear wall gaps across hosted openings (0.42..4.20 m) and heal L/T corners!
+    // 3. Merge cospatial parallel duplicate walls, bridge collinear gaps across hosted openings
+    //    (0.42..4.20 m), and heal L/T corners.
+    merge_cospatial_parallel_walls(&mut created_walls);
     bridge_collinear_wall_gaps(&mut created_walls);
     heal_wall_centerline_corners(&mut created_walls);
 
@@ -405,80 +407,11 @@ pub fn reconstruct_building(
     }
     doc.recompute_wall_joins();
 
-    // 4. Host Openings & Place Furniture / Sanitary Fixtures from `BlockInsert`s
+    // 4. Bridge wall gaps at Door/Window inserts, then host Openings & place Fixtures.
     let mut openings_hosted = 0usize;
     let mut fixtures_placed = 0usize;
-    struct ExtractedInsert {
-        id: Id,
-        block_name: String,
-        layer_name: String,
-        pos: Point2,
-        scale_xy: [f64; 2],
-        rot_rad: f64,
-        oriented_size_m: Option<[f64; 2]>,
-        sub_blocks: Vec<String>,
-        attrs: BTreeMap<String, String>,
-    }
-    let inserts: Vec<ExtractedInsert> = doc
-        .drafting
-        .iter()
-        .filter_map(|(id, rec)| match &rec.geometry {
-            DraftingGeometry::BlockInsert {
-                block_name,
-                position,
-                scale_xy,
-                rotation_rad,
-                attributes,
-            } => {
-                let raw_pos =
-                    Point2::new(position.x * unit_scale, position.y * unit_scale).normalized();
-                let world_center = rec
-                    .ext
-                    .get("world_center_m")
-                    .and_then(|v| v.as_array())
-                    .filter(|arr| arr.len() >= 2)
-                    .and_then(|arr| {
-                        Some(Point2::new(arr[0].as_f64()?, arr[1].as_f64()?).normalized())
-                    })
-                    .unwrap_or(raw_pos);
-                let oriented_size_m = rec
-                    .ext
-                    .get("oriented_size_m")
-                    .and_then(|v| v.as_array())
-                    .filter(|arr| arr.len() >= 2)
-                    .and_then(|arr| Some([arr[0].as_f64()?, arr[1].as_f64()?]));
-                let sub_blocks: Vec<String> = rec
-                    .ext
-                    .get("sub_blocks")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let layer_name = rec
-                    .ext
-                    .get("layer_name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| doc.layers.get(&rec.layer_id).map(|l| l.name.clone()))
-                    .unwrap_or_else(|| "0".into());
-                Some(ExtractedInsert {
-                    id: id.clone(),
-                    block_name: block_name.clone(),
-                    layer_name,
-                    pos: world_center,
-                    scale_xy: *scale_xy,
-                    rot_rad: *rotation_rad,
-                    oriented_size_m,
-                    sub_blocks,
-                    attrs: attributes.clone(),
-                })
-            }
-            _ => None,
-        })
-        .collect();
+    let inserts = collect_block_inserts(doc, unit_scale);
+    bridge_door_insert_wall_gaps_from_inserts(doc, &storey_id, &inserts, unit_scale);
 
     for ExtractedInsert {
         id: ins_id,
@@ -488,6 +421,10 @@ pub fn reconstruct_building(
         scale_xy,
         rot_rad,
         oriented_size_m,
+        world_bbox_m,
+        front_dir_xy,
+        is_shower_symbol,
+        plan_block: _,
         sub_blocks,
         attrs,
     } in inserts
@@ -498,15 +435,60 @@ pub fn reconstruct_building(
             .map(|sz| (sz[0].abs(), sz[1].abs()))
             .unwrap_or((0.60, 0.65));
 
-        if let Some(fix_kind) = classify_fixture_block(&lower, &layer_lower, w_m, d_m, &sub_blocks)
-        {
+        if let Some(fix_kind) = classify_fixture_block(
+            &lower,
+            &layer_lower,
+            w_m,
+            d_m,
+            &sub_blocks,
+            is_shower_symbol,
+            front_dir_xy.is_some(),
+        ) {
             let fidx = doc.building.fixtures.len() + 1;
             let fid = deterministic_id(&format!("reconstruct:fixture:{ins_id}:{fidx}"));
-            let (fw, fd) = if oriented_size_m.is_some() {
+            let mut rotation_deg = normalize_zero(rot_rad.to_degrees().rem_euclid(360.0));
+            let (mut fw, mut fd) = if oriented_size_m.is_some() {
                 (w_m.clamp(0.25, 4.5), d_m.clamp(0.12, 3.5))
             } else {
                 default_fixture_size(fix_kind)
             };
+            if let (Some([fx, fy]), Some((lfx, lfy))) =
+                (front_dir_xy, fixture_local_front(fix_kind))
+            {
+                let world_front_angle = crate::math::d_atan2(fy, fx);
+                let local_front_angle = crate::math::d_atan2(lfy, lfx);
+                rotation_deg = normalize_zero(
+                    (world_front_angle - local_front_angle)
+                        .to_degrees()
+                        .rem_euclid(360.0),
+                );
+                let rem90 = rotation_deg.rem_euclid(90.0);
+                let axis_aligned = rem90 <= 5.0 || rem90 >= 85.0;
+                if let Some([bx0, by0, bx1, by1]) = world_bbox_m.filter(|_| axis_aligned) {
+                    let bw = (bx1 - bx0).abs();
+                    let bd = (by1 - by0).abs();
+                    if bw >= 0.05 && bd >= 0.05 {
+                        let quad = ((rotation_deg / 90.0).round() as i32).rem_euclid(4);
+                        let (lw, ld) = if quad % 2 == 0 { (bw, bd) } else { (bd, bw) };
+                        fw = lw.clamp(0.25, 4.5);
+                        fd = ld.clamp(0.12, 3.5);
+                    }
+                } else if oriented_size_m.is_some() {
+                    let (s, c) = (d_sin(rot_rad), d_cos(rot_rad));
+                    let swap = if lfy.abs() > 0.5 {
+                        (c * fx + s * fy).abs() > 0.707
+                    } else if lfx.abs() > 0.5 {
+                        (-s * fx + c * fy).abs() > 0.707
+                    } else {
+                        false
+                    };
+                    if swap {
+                        std::mem::swap(&mut fw, &mut fd);
+                        fw = fw.clamp(0.25, 4.5);
+                        fd = fd.clamp(0.12, 3.5);
+                    }
+                }
+            }
             doc.building.fixtures.insert(
                 fid.clone(),
                 Fixture {
@@ -516,7 +498,7 @@ pub fn reconstruct_building(
                     kind: fix_kind.into(),
                     room: None,
                     position: pos,
-                    rotation_deg: normalize_zero(rot_rad.to_degrees().rem_euclid(360.0)),
+                    rotation_deg,
                     width_m: normalize_zero(fw),
                     depth_m: normalize_zero(fd),
                     height_m: None,
@@ -527,50 +509,14 @@ pub fn reconstruct_building(
             continue;
         }
 
-        let op_kind = if contains_token(&layer_lower, "door|דלת|a-door")
-            || contains_token(&lower, "door|דלת")
-            || (lower.starts_with('d')
-                && lower.len() <= 4
-                && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
-        {
-            Some(OpeningKind::Door)
-        } else if contains_token(&layer_lower, "win|חלון|a-win|a-glaz")
-            || contains_token(&lower, "win|חלון")
-            || (lower.starts_with('w')
-                && lower.len() <= 4
-                && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
-        {
-            Some(OpeningKind::Window)
-        } else {
-            None
-        };
+        let op_kind = classify_opening_insert(&lower, &layer_lower);
 
         if let Some(kind) = op_kind {
-            let op_dir = match oriented_size_m {
-                Some([ow, od]) if od.abs() > ow.abs() * 1.8 => {
-                    Some(Vec2::new(-d_sin(rot_rad), d_cos(rot_rad)))
-                }
-                _ => Some(Vec2::new(d_cos(rot_rad), d_sin(rot_rad))),
-            };
+            let op_dir = opening_dir(oriented_size_m, rot_rad);
             if let Some((host_id, offset_m)) = find_closest_wall_host(doc, &storey_id, pos, op_dir)
             {
-                let nominal_w = attrs
-                    .get("WIDTH")
-                    .or_else(|| attrs.get("רוחב"))
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|v| if v > 10.0 { v * 0.01 } else { v })
-                    .or_else(|| parse_trailing_width_cm(&bname))
-                    .unwrap_or_else(|| {
-                        if let Some([ow, od]) = oriented_size_m {
-                            if kind == OpeningKind::Window {
-                                ow.abs().max(od.abs()).clamp(0.45, 4.50)
-                            } else {
-                                ow.abs().min(od.abs()).clamp(0.65, 1.40)
-                            }
-                        } else {
-                            (scale_xy[0].abs() * unit_scale).clamp(0.60, 2.40)
-                        }
-                    });
+                let nominal_w =
+                    opening_width_m(kind, &bname, &attrs, oriented_size_m, scale_xy, unit_scale);
                 // Clear width ONLY if explicitly stated in attributes!
                 let clear_w = attrs
                     .get("CLEAR_WIDTH")
@@ -603,6 +549,42 @@ pub fn reconstruct_building(
                 openings_hosted += 1;
             }
         }
+    }
+
+    // Prune stray legend/detail fixtures placed > 2.0 m outside the building wall envelope
+    let (mut wall_count, mut min_wx, mut min_wy, mut max_wx, mut max_wy) = (
+        0usize,
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for w in doc.building.walls.values() {
+        if w.storey != storey_id {
+            continue;
+        }
+        if let Some(l) = w.primary_line() {
+            wall_count += 1;
+            for p in [l.start, l.end] {
+                min_wx = min_wx.min(p.x);
+                min_wy = min_wy.min(p.y);
+                max_wx = max_wx.max(p.x);
+                max_wy = max_wy.max(p.y);
+            }
+        }
+    }
+    if wall_count >= 4 {
+        let before = doc.building.fixtures.len();
+        doc.building.fixtures.retain(|_, fx| {
+            if fx.storey != storey_id {
+                return true;
+            }
+            fx.position.x >= min_wx - 2.0
+                && fx.position.x <= max_wx + 2.0
+                && fx.position.y >= min_wy - 2.0
+                && fx.position.y <= max_wy + 2.0
+        });
+        fixtures_placed = fixtures_placed.saturating_sub(before - doc.building.fixtures.len());
     }
 
     // 4b. Host openings carried inside `UnknownOpaque` door/window proxy entities
@@ -1065,6 +1047,406 @@ fn insert_hosted_opening(
     );
 }
 
+/// Merge cospatial parallel duplicate walls whose centerlines sit within
+/// `0.50 * (th_i + th_j) + 0.03 m` and overlap by at least `50%` of the shorter wall.
+#[inline(never)]
+fn merge_cospatial_parallel_walls(walls: &mut Vec<(Wall, String)>) {
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        let n = walls.len();
+        'outer: for i in 0..n {
+            let (Some(li), th_i) = (walls[i].0.primary_line(), walls[i].0.thickness.value) else {
+                continue;
+            };
+            let Some(dir_i) = li.direction() else {
+                continue;
+            };
+            let len_i = li.length();
+            for j in (i + 1)..n {
+                let (Some(lj), th_j) = (walls[j].0.primary_line(), walls[j].0.thickness.value)
+                else {
+                    continue;
+                };
+                let Some(dir_j) = lj.direction() else {
+                    continue;
+                };
+                let len_j = lj.length();
+                if dir_i.cross(dir_j).abs() > WALL_PARALLEL_SIN_TOL
+                    && dir_i.dot(dir_j).abs() < 0.995
+                {
+                    continue;
+                }
+                let mid_j = lj.start.midpoint(lj.end);
+                let perp = (mid_j - li.start).cross(dir_i).abs();
+                if perp > 0.50 * (th_i + th_j) + 0.03 {
+                    continue;
+                }
+                let s0 = (lj.start - li.start).dot(dir_i);
+                let s1 = (lj.end - li.start).dot(dir_i);
+                let ov_len = s0.max(s1).min(len_i) - s0.min(s1).max(0.0);
+                if ov_len < 0.50 * len_i.min(len_j) {
+                    continue;
+                }
+                let (p_idx, a_idx) =
+                    if len_j > len_i + 1.0e-4 || ((len_j - len_i).abs() <= 1.0e-4 && th_j > th_i) {
+                        (j, i)
+                    } else {
+                        (i, j)
+                    };
+                if perp <= 0.12 {
+                    if let (Some(lp), Some(la)) =
+                        (walls[p_idx].0.primary_line(), walls[a_idx].0.primary_line())
+                    {
+                        if let Some(dir_p) = lp.direction() {
+                            let len_p = lp.length();
+                            let p0 = (la.start - lp.start).dot(dir_p);
+                            let p1 = (la.end - lp.start).dot(dir_p);
+                            let span_lo = p0.min(p1).min(0.0);
+                            let span_hi = p0.max(p1).max(len_p);
+                            let new_start = (lp.start + dir_p.scale(span_lo)).normalized();
+                            let new_end = (lp.start + dir_p.scale(span_hi)).normalized();
+                            walls[p_idx].0.axis =
+                                vec![Curve2::Line(Line2::new(new_start, new_end))];
+                        }
+                    }
+                }
+                walls[p_idx].0.thickness.value =
+                    normalize_zero((0.5 * (th_i + th_j) + perp).clamp(th_i.max(th_j), 0.45));
+                let extra_refs = walls[a_idx].0.refs.clone();
+                walls[p_idx].0.refs.extend(extra_refs);
+                walls.remove(a_idx);
+                merged_any = true;
+                break 'outer;
+            }
+        }
+    }
+}
+
+fn classify_opening_insert(lower: &str, layer_lower: &str) -> Option<OpeningKind> {
+    if contains_token(layer_lower, "door|דלת|a-door")
+        || contains_token(lower, "door|דלת")
+        || (lower.starts_with('d')
+            && lower.len() <= 4
+            && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
+    {
+        Some(OpeningKind::Door)
+    } else if contains_token(layer_lower, "win|חלון|a-win|a-glaz")
+        || contains_token(lower, "win|חלון")
+        || (lower.starts_with('w')
+            && lower.len() <= 4
+            && lower.chars().skip(1).all(|c| c.is_ascii_digit()))
+    {
+        Some(OpeningKind::Window)
+    } else {
+        None
+    }
+}
+
+struct ExtractedInsert {
+    id: Id,
+    block_name: String,
+    layer_name: String,
+    pos: Point2,
+    scale_xy: [f64; 2],
+    rot_rad: f64,
+    oriented_size_m: Option<[f64; 2]>,
+    world_bbox_m: Option<[f64; 4]>,
+    front_dir_xy: Option<[f64; 2]>,
+    is_shower_symbol: bool,
+    plan_block: bool,
+    sub_blocks: Vec<String>,
+    attrs: BTreeMap<String, String>,
+}
+
+#[inline(never)]
+fn collect_block_inserts(doc: &CanonicalDocument, unit_scale: f64) -> Vec<ExtractedInsert> {
+    doc.drafting
+        .iter()
+        .filter_map(|(id, rec)| match &rec.geometry {
+            DraftingGeometry::BlockInsert {
+                block_name,
+                position,
+                scale_xy,
+                rotation_rad,
+                attributes,
+            } => {
+                let raw_pos =
+                    Point2::new(position.x * unit_scale, position.y * unit_scale).normalized();
+                let ext_f64s = |k: &str, n: usize| {
+                    rec.ext
+                        .get(k)
+                        .and_then(|v| v.as_array())
+                        .filter(|a| a.len() >= n)
+                };
+                let world_center = ext_f64s("world_center_m", 2)
+                    .and_then(|arr| {
+                        Some(Point2::new(arr[0].as_f64()?, arr[1].as_f64()?).normalized())
+                    })
+                    .unwrap_or(raw_pos);
+                let oriented_size_m = ext_f64s("oriented_size_m", 2)
+                    .and_then(|arr| Some([arr[0].as_f64()?, arr[1].as_f64()?]));
+                let world_bbox_m = ext_f64s("world_bbox_m", 4).and_then(|arr| {
+                    Some([
+                        arr[0].as_f64()?,
+                        arr[1].as_f64()?,
+                        arr[2].as_f64()?,
+                        arr[3].as_f64()?,
+                    ])
+                });
+                let front_dir_xy = ext_f64s("front_dir_xy", 2).and_then(|arr| {
+                    let fx = arr[0].as_f64()?;
+                    let fy = arr[1].as_f64()?;
+                    let len = libm::sqrt(fx * fx + fy * fy);
+                    (len > 1.0e-6).then_some([fx / len, fy / len])
+                });
+                let flag = |k: &str| rec.ext.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+                let sub_blocks: Vec<String> = rec
+                    .ext
+                    .get("sub_blocks")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let layer_name = rec
+                    .ext
+                    .get("layer_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| doc.layers.get(&rec.layer_id).map(|l| l.name.clone()))
+                    .unwrap_or_else(|| "0".into());
+                Some(ExtractedInsert {
+                    id: id.clone(),
+                    block_name: block_name.clone(),
+                    layer_name,
+                    pos: world_center,
+                    scale_xy: *scale_xy,
+                    rot_rad: *rotation_rad,
+                    oriented_size_m,
+                    world_bbox_m,
+                    front_dir_xy,
+                    is_shower_symbol: flag("is_shower_symbol"),
+                    plan_block: flag("plan_block"),
+                    sub_blocks,
+                    attrs: attributes.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn opening_dir(oriented_size_m: Option<[f64; 2]>, rot_rad: f64) -> Option<Vec2> {
+    match oriented_size_m {
+        Some([ow, od]) if od.abs() > ow.abs() * 1.8 => {
+            Some(Vec2::new(-d_sin(rot_rad), d_cos(rot_rad)))
+        }
+        _ => Some(Vec2::new(d_cos(rot_rad), d_sin(rot_rad))),
+    }
+}
+
+#[inline(never)]
+fn opening_width_m(
+    kind: OpeningKind,
+    block_name: &str,
+    attrs: &BTreeMap<String, String>,
+    oriented_size_m: Option<[f64; 2]>,
+    scale_xy: [f64; 2],
+    unit_scale: f64,
+) -> f64 {
+    let raw = attrs
+        .get("WIDTH")
+        .or_else(|| attrs.get("רוחב"))
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|v| if v > 10.0 { v * 0.01 } else { v })
+        .or_else(|| parse_trailing_width_cm(block_name));
+    if let Some(w) = raw {
+        return w;
+    }
+    if let Some([ow, od]) = oriented_size_m {
+        if kind == OpeningKind::Window {
+            ow.abs().max(od.abs()).clamp(0.45, 4.50)
+        } else {
+            ow.abs().min(od.abs()).clamp(0.65, 1.40)
+        }
+    } else {
+        (scale_xy[0].abs() * unit_scale).clamp(0.60, 2.40)
+    }
+}
+
+/// Extend open wall endpoints across unbridged `Door`/`Window` block inserts (`0.55..=2.40 m`)
+/// when extending toward a collinear wall stub or perpendicular wall closes the gap.
+#[cfg(test)]
+fn bridge_door_insert_wall_gaps(doc: &mut CanonicalDocument, storey_id: &str, unit_scale: f64) {
+    let inserts = collect_block_inserts(doc, unit_scale);
+    bridge_door_insert_wall_gaps_from_inserts(doc, storey_id, &inserts, unit_scale);
+}
+
+#[inline(never)]
+fn bridge_door_insert_wall_gaps_from_inserts(
+    doc: &mut CanonicalDocument,
+    storey_id: &str,
+    inserts: &[ExtractedInsert],
+    unit_scale: f64,
+) {
+    let mut extended_any = false;
+    for ins in inserts {
+        if ins.plan_block {
+            continue;
+        }
+        let lower = ins.block_name.to_ascii_lowercase();
+        let layer_lower = ins.layer_name.trim().to_ascii_lowercase();
+        if contains_token(&layer_lower, "הריסה|demo|פירוק|להרוס|harisa|piruk") {
+            continue;
+        }
+        let (w_m, d_m) = ins
+            .oriented_size_m
+            .map(|sz| (sz[0].abs(), sz[1].abs()))
+            .unwrap_or((0.60, 0.65));
+        if classify_fixture_block(
+            &lower,
+            &layer_lower,
+            w_m,
+            d_m,
+            &ins.sub_blocks,
+            ins.is_shower_symbol,
+            ins.front_dir_xy.is_some(),
+        )
+        .is_some()
+        {
+            continue;
+        }
+        let Some(kind) = classify_opening_insert(&lower, &layer_lower) else {
+            continue;
+        };
+        let width = opening_width_m(
+            kind,
+            &ins.block_name,
+            &ins.attrs,
+            ins.oriented_size_m,
+            ins.scale_xy,
+            unit_scale,
+        );
+        if !(0.55..=2.40).contains(&width) {
+            continue;
+        }
+        let pos = ins.pos;
+        let op_dir = opening_dir(ins.oriented_size_m, ins.rot_rad);
+        let covered = doc.building.walls.values().any(|w| {
+            w.storey == storey_id
+                && w.primary_line()
+                    .map(|l| l.project(pos).1.distance(pos) <= 0.25)
+                    .unwrap_or(false)
+        });
+        if covered {
+            continue;
+        }
+        let wall_snap: Vec<(Id, Line2, Vec2)> = doc
+            .building
+            .walls
+            .values()
+            .filter(|w| w.storey == storey_id)
+            .filter_map(|w| {
+                let l = w.primary_line()?;
+                let d = l.direction()?;
+                Some((w.id.clone(), l, d))
+            })
+            .collect();
+
+        // Pick best open endpoint aligned within ~25 deg (cos 25 deg ~= 0.906)
+        let mut best_ep: Option<(usize, bool, f64, f64)> = None;
+        for (idx, (_, line, dir)) in wall_snap.iter().enumerate() {
+            if let Some(od) = op_dir {
+                if dir.dot(od).abs() < 0.906 {
+                    continue;
+                }
+            }
+            let perp = (pos - line.start).cross(*dir).abs();
+            if perp > 0.25 {
+                continue;
+            }
+            for (is_end, end_pt, outward) in
+                [(true, line.end, *dir), (false, line.start, dir.scale(-1.0))]
+            {
+                let along = (pos - end_pt).dot(outward);
+                if (0.0..=1.35).contains(&along) {
+                    let score = along + perp * 2.0;
+                    if best_ep.map(|b| score < b.3).unwrap_or(true) {
+                        best_ep = Some((idx, is_end, along, score));
+                    }
+                }
+            }
+        }
+        let Some((src_idx, is_end, along, _)) = best_ep else {
+            continue;
+        };
+        let (ref src_id, src_line, src_dir) = wall_snap[src_idx];
+        let (end_pt, outward) = if is_end {
+            (src_line.end, src_dir)
+        } else {
+            (src_line.start, src_dir.scale(-1.0))
+        };
+        let max_reach = (along + width * 0.55).min(1.60) + 0.35;
+
+        let mut best_t: Option<f64> = None;
+        for (oidx, (_, other_line, other_dir)) in wall_snap.iter().enumerate() {
+            if oidx == src_idx {
+                continue;
+            }
+            let hit_t = if other_dir.cross(outward).abs() <= 0.15 {
+                let t0 = (other_line.start - end_pt).dot(outward);
+                let t1 = (other_line.end - end_pt).dot(outward);
+                let (t_near, near_pt) = if t0 <= t1 {
+                    (t0, other_line.start)
+                } else {
+                    (t1, other_line.end)
+                };
+                let perp = (near_pt - src_line.start).cross(src_dir).abs();
+                if perp <= 0.35 && t_near > 0.0 && t_near <= max_reach {
+                    Some(t_near)
+                } else {
+                    None
+                }
+            } else {
+                infinite_line_intersection(src_line, *other_line).and_then(|ix| {
+                    let t_hit = (ix - end_pt).dot(outward);
+                    if t_hit > 0.0
+                        && t_hit <= max_reach
+                        && other_line.project(ix).1.distance(ix) <= 0.35
+                    {
+                        Some(t_hit)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(t) = hit_t {
+                if best_t.map(|bt| t < bt).unwrap_or(true) {
+                    best_t = Some(t);
+                }
+            }
+        }
+        if let Some(t) = best_t {
+            let new_pt = (end_pt + outward.scale(t)).normalized();
+            let new_line = if is_end {
+                Line2::new(src_line.start, new_pt)
+            } else {
+                Line2::new(new_pt, src_line.end)
+            };
+            if let Some(w) = doc.building.walls.get_mut(src_id) {
+                w.axis = vec![Curve2::Line(new_line)];
+                extended_any = true;
+            }
+        }
+    }
+    if extended_any {
+        doc.recompute_wall_joins();
+    }
+}
+
 /// Bridge collinear wall stubs separated by a gap (`0.02..=4.20 m`) on the same layer
 /// with matching thickness (`<= 0.08 m`) and lateral alignment (`<= max(t1, t2) * 0.5 + 0.08 m`).
 fn bridge_collinear_wall_gaps(walls: &mut Vec<(Wall, String)>) {
@@ -1219,16 +1601,6 @@ fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
             "wardrobe" => (0.0, -1.0),
             _ => continue,
         };
-        let rad = fx.rotation_deg.to_radians();
-        let (s, c) = (d_sin(rad), d_cos(rad));
-        let fdir = Vec2::new(lfx * c - lfy * s, lfx * s + lfy * c);
-        let half_front = if lfx.abs() > 0.5 {
-            fx.width_m * 0.5
-        } else {
-            fx.depth_m * 0.5
-        };
-        let front_edge = fx.position + fdir.scale(half_front);
-        let back_edge = fx.position - fdir.scale(half_front);
         let nearest = |origin: Point2, dir: Vec2| -> f64 {
             let mut best = 99.0_f64;
             for &seg in &wall_lines {
@@ -1246,6 +1618,55 @@ fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
             }
             best
         };
+        let world_front = |deg: f64| -> Vec2 {
+            let rad = deg.to_radians();
+            let (s, c) = (d_sin(rad), d_cos(rad));
+            Vec2::new(lfx * c - lfy * s, lfx * s + lfy * c)
+        };
+        let needs_axis_swap = match fx.kind.as_str() {
+            "wc" | "toilet" => fx.width_m > fx.depth_m * 1.12,
+            "bed_single" | "bed_double" | "bed" => {
+                fx.depth_m > fx.width_m * 1.15 && !(fx.kind == "bed_double" && fx.width_m >= 1.85)
+            }
+            _ => false,
+        };
+        if needs_axis_swap {
+            std::mem::swap(&mut fx.width_m, &mut fx.depth_m);
+            let half_front = if lfx.abs() > 0.5 {
+                fx.width_m * 0.5
+            } else {
+                fx.depth_m * 0.5
+            };
+            let cand_a = normalize_zero((fx.rotation_deg + 90.0).rem_euclid(360.0));
+            let cand_b = normalize_zero((fx.rotation_deg - 90.0).rem_euclid(360.0));
+            let fa = world_front(cand_a);
+            let fb = world_front(cand_b);
+            let d_back_a = nearest(fx.position - fa.scale(half_front), fa.scale(-1.0));
+            let d_front_a = nearest(fx.position + fa.scale(half_front), fa);
+            let d_back_b = nearest(fx.position - fb.scale(half_front), fb.scale(-1.0));
+            let d_front_b = nearest(fx.position + fb.scale(half_front), fb);
+            let ok_a = d_back_a <= 0.35 && d_front_a > 0.35;
+            let ok_b = d_back_b <= 0.35 && d_front_b > 0.35;
+            fx.rotation_deg = if ok_a && !ok_b {
+                cand_a
+            } else if ok_b && !ok_a {
+                cand_b
+            } else if d_back_a < d_back_b - 1.0e-4
+                || ((d_back_a - d_back_b).abs() <= 1.0e-4 && d_front_a >= d_front_b)
+            {
+                cand_a
+            } else {
+                cand_b
+            };
+        }
+        let fdir = world_front(fx.rotation_deg);
+        let half_front = if lfx.abs() > 0.5 {
+            fx.width_m * 0.5
+        } else {
+            fx.depth_m * 0.5
+        };
+        let front_edge = fx.position + fdir.scale(half_front);
+        let back_edge = fx.position - fdir.scale(half_front);
         if nearest(front_edge, fdir) < 0.25 && nearest(back_edge, fdir.scale(-1.0)) > 0.45 {
             fx.rotation_deg = normalize_zero((fx.rotation_deg + 180.0).rem_euclid(360.0));
         }
@@ -1411,14 +1832,31 @@ fn default_fixture_size(kind: &str) -> (f64, f64) {
         .unwrap_or((0.60, 0.65))
 }
 
+fn fixture_local_front(kind: &str) -> Option<(f64, f64)> {
+    match kind {
+        "wc" | "toilet" | "washer" | "basin" | "vanity_sink" | "desk" => Some((0.0, 1.0)),
+        "bed_single" | "bed_double" | "bed" => Some((1.0, 0.0)),
+        "wardrobe" => Some((0.0, -1.0)),
+        _ => None,
+    }
+}
+
 fn classify_fixture_block(
     lower: &str,
     layer_lower: &str,
     w_m: f64,
     d_m: f64,
     sub_blocks: &[String],
+    is_shower_symbol: bool,
+    has_front_dir: bool,
 ) -> Option<&'static str> {
-    if contains_token(lower, "kolav|קולב") {
+    if contains_token(
+        layer_lower,
+        "door|דלת|a-door|win|חלון|a-win|a-glaz|inst|אינסטל|elec|חשמל|drain|ניקוז|hu|hvac",
+    ) || contains_token(
+        lower,
+        "door|דלת|mmdwin|window|חלון|kolav|קולב|mehalek|מחלק|luah|לוח|venta|ונטה|berz|ברז|drain|ניקוז",
+    ) {
         return None;
     }
     if sub_blocks.iter().any(|s| contains_token(s, "kolav|קולב"))
@@ -1459,6 +1897,9 @@ fn classify_fixture_block(
             Some("kitchen_counter")
         };
     }
+    if contains_token(lower, "desk|מכתבה|table-d|table_d") {
+        return Some("desk");
+    }
     if contains_token(lower, "table|שולחן|t120") {
         return if w_m.max(d_m) <= 1.15 && w_m.min(d_m) <= 0.72 {
             Some("coffee_table")
@@ -1466,8 +1907,12 @@ fn classify_fixture_block(
             Some("dining_table")
         };
     }
-    if contains_token(lower, "desk|מכתבה") {
-        return Some("desk");
+    if contains_token(lower, "basin|sink|כיור") {
+        return if w_m.max(d_m) >= 0.72 {
+            Some("vanity_sink")
+        } else {
+            Some("basin")
+        };
     }
     if contains_token(lower, "wc|toilet|אסלה") {
         return Some("wc");
@@ -1481,17 +1926,18 @@ fn classify_fixture_block(
     if contains_token(lower, "washer|washing|כביסה|מ_א_|מ.כ") {
         return Some("washer");
     }
-    if contains_token(lower, "basin|sink|כיור") {
-        return if w_m.max(d_m) >= 0.72 {
-            Some("vanity_sink")
-        } else {
-            Some("basin")
-        };
-    }
     // Anonymous `*U*` blocks on known fixture/furniture layers
     if contains_token(layer_lower, "sanit|סניטר") {
         let hi = w_m.max(d_m);
         let lo = w_m.min(d_m);
+        if is_shower_symbol
+            || ((0.75..=1.25).contains(&hi)
+                && (0.75..=1.15).contains(&lo)
+                && (hi - lo).abs() <= 0.15
+                && !has_front_dir)
+        {
+            return Some("shower");
+        }
         if hi >= 1.60 && (0.45..=1.0).contains(&lo) {
             return Some("laundry_counter");
         }
@@ -1508,10 +1954,10 @@ fn classify_fixture_block(
         if (1.20..=3.20).contains(&hi) && (0.48..=0.72).contains(&lo) {
             return Some("wardrobe");
         }
-        if (1.85..=2.35).contains(&hi) && (1.35..=2.15).contains(&lo) {
+        if (1.75..=2.45).contains(&hi) && (1.30..=2.55).contains(&lo) {
             return Some("bed_double");
         }
-        if (1.80..=2.15).contains(&hi) && (0.80..=1.20).contains(&lo) {
+        if (1.75..=2.45).contains(&hi) && (0.80..=1.22).contains(&lo) {
             return Some("bed_single");
         }
     }
@@ -2509,18 +2955,18 @@ mod tests {
 
         // 2. Fixture classification: chair vs armchair vs wheelchair
         assert_eq!(
-            super::classify_fixture_block("armchair_1", "furn", 0.9, 0.85, &[]),
+            super::classify_fixture_block("armchair_1", "furn", 0.9, 0.85, &[], false, false),
             Some("armchair")
         );
         for tok in ["chair_1", "כיסא", "כסא", "seat_2"] {
             assert_eq!(
-                super::classify_fixture_block(tok, "furn", 0.45, 0.45, &[]),
+                super::classify_fixture_block(tok, "furn", 0.45, 0.45, &[], false, false),
                 Some("chair"),
                 "expected chair for {tok}"
             );
         }
         assert_eq!(
-            super::classify_fixture_block("wheelchair", "anno", 0.7, 0.9, &[]),
+            super::classify_fixture_block("wheelchair", "anno", 0.7, 0.9, &[], false, false),
             None
         );
 
@@ -2948,5 +3394,395 @@ mod tests {
         assert_eq!(col_walls.len(), 1);
         let merged = col_walls[0].0.primary_line().unwrap();
         assert!((merged.start.x - 0.0).abs() < 1.0e-4 && (merged.end.x - 4.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn fixture_classification_exclusions_priority_shower_and_bed_ranges() {
+        assert_eq!(
+            super::classify_fixture_block(
+                &"Sink for Toilet".to_ascii_lowercase(),
+                "sanit",
+                0.45,
+                0.35,
+                &[],
+                false,
+                false
+            ),
+            Some("basin")
+        );
+        assert_eq!(
+            super::classify_fixture_block(
+                &"Door_Bathroom_80".to_ascii_lowercase(),
+                "sanit",
+                0.80,
+                0.20,
+                &[],
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            super::classify_fixture_block(
+                &"mehalekmaim".to_ascii_lowercase(),
+                "sanit",
+                0.50,
+                0.25,
+                &[],
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            super::classify_fixture_block(
+                &"$0$TABLE-D".to_ascii_lowercase(),
+                "furn",
+                1.20,
+                0.60,
+                &[],
+                false,
+                false
+            ),
+            Some("desk")
+        );
+        assert_eq!(
+            super::classify_fixture_block("*u12", "sanit", 0.85, 0.90, &[], true, true),
+            Some("shower")
+        );
+        assert_eq!(
+            super::classify_fixture_block("*u13", "sanit", 0.90, 0.85, &[], false, false),
+            Some("shower")
+        );
+        assert_eq!(
+            super::classify_fixture_block("*u14", "sanit", 0.90, 0.85, &[], false, true),
+            Some("vanity_sink")
+        );
+        assert_eq!(
+            super::classify_fixture_block("*u15", "furn", 1.78, 0.90, &[], false, false),
+            Some("bed_single")
+        );
+        assert_eq!(
+            super::classify_fixture_block("*u16", "furn", 2.40, 2.40, &[], false, false),
+            Some("bed_double")
+        );
+    }
+
+    #[test]
+    fn front_dir_rotation_swap_axis_alignment_and_envelope_pruning() {
+        use crate::document::{DraftingRecord, Layer};
+
+        let mut doc = super::CanonicalDocument::new(crate::document::Units::M);
+        doc.layers.insert(
+            "L_W".into(),
+            Layer {
+                id: "L_W".into(),
+                name: "A-WALL".into(),
+                color_rgba: [255, 255, 255, 255],
+                line_weight_mm: 0.25,
+                linetype: "CONTINUOUS".into(),
+                visible: true,
+                locked: false,
+                frozen: false,
+                plottable: true,
+            },
+        );
+        doc.layers.insert(
+            "L_F".into(),
+            Layer {
+                id: "L_F".into(),
+                name: "FURN".into(),
+                color_rgba: [255, 255, 255, 255],
+                line_weight_mm: 0.25,
+                linetype: "CONTINUOUS".into(),
+                visible: true,
+                locked: false,
+                frozen: false,
+                plottable: true,
+            },
+        );
+        let add_line = |doc: &mut super::CanonicalDocument, id: &str, x0, y0, x1, y1| {
+            doc.drafting.insert(
+                id.into(),
+                DraftingRecord::new(
+                    id.into(),
+                    "L_W".into(),
+                    super::DraftingGeometry::Line {
+                        curve: super::Curve2::Line(super::Line2::new(
+                            super::Point2::new(x0, y0),
+                            super::Point2::new(x1, y1),
+                        )),
+                    },
+                ),
+            );
+        };
+        // 5m x 4m room envelope
+        add_line(&mut doc, "S0", 0.0, 0.0, 5.0, 0.0);
+        add_line(&mut doc, "S1", 0.0, 0.2, 5.0, 0.2);
+        add_line(&mut doc, "N0", 0.0, 3.8, 5.0, 3.8);
+        add_line(&mut doc, "N1", 0.0, 4.0, 5.0, 4.0);
+        add_line(&mut doc, "W0", 0.0, 0.0, 0.0, 4.0);
+        add_line(&mut doc, "W1", 0.2, 0.0, 0.2, 4.0);
+        add_line(&mut doc, "E0", 4.8, 0.0, 4.8, 4.0);
+        add_line(&mut doc, "E1", 5.0, 0.0, 5.0, 4.0);
+
+        // Toilet-1 facing East (+X) with world_bbox_m [0.2, 1.0, 0.76, 1.45] -> width 0.45, depth 0.56, rot 270 deg
+        let mut wc_rec = DraftingRecord::new(
+            "WC1".into(),
+            "L_F".into(),
+            super::DraftingGeometry::BlockInsert {
+                block_name: "Toilet-1".into(),
+                position: super::Point2::new(0.48, 1.225),
+                scale_xy: [1.0, 1.0],
+                rotation_rad: 0.0,
+                attributes: Default::default(),
+            },
+        );
+        wc_rec
+            .ext
+            .insert("front_dir_xy".into(), serde_json::json!([1.0, 0.0]));
+        wc_rec.ext.insert(
+            "world_bbox_m".into(),
+            serde_json::json!([0.2, 1.0, 0.76, 1.45]),
+        );
+        wc_rec
+            .ext
+            .insert("oriented_size_m".into(), serde_json::json!([0.56, 0.45]));
+        doc.drafting.insert("WC1".into(), wc_rec);
+
+        // Bed facing South (-Y) with oriented_size_m swapped along local Y -> swap so width > depth and rot 270 deg
+        let mut bed_rec = DraftingRecord::new(
+            "BED1".into(),
+            "L_F".into(),
+            super::DraftingGeometry::BlockInsert {
+                block_name: "Bed_Double".into(),
+                position: super::Point2::new(3.0, 2.8),
+                scale_xy: [1.0, 1.0],
+                rotation_rad: 0.0,
+                attributes: Default::default(),
+            },
+        );
+        bed_rec
+            .ext
+            .insert("front_dir_xy".into(), serde_json::json!([0.0, -1.0]));
+        bed_rec
+            .ext
+            .insert("oriented_size_m".into(), serde_json::json!([1.60, 2.00]));
+        doc.drafting.insert("BED1".into(), bed_rec);
+
+        // Stray legend fixture > 2.0 m outside envelope -> must be pruned
+        doc.drafting.insert(
+            "STRAY".into(),
+            DraftingRecord::new(
+                "STRAY".into(),
+                "L_F".into(),
+                super::DraftingGeometry::BlockInsert {
+                    block_name: "Toilet-Legend".into(),
+                    position: super::Point2::new(10.0, 10.0),
+                    scale_xy: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    attributes: Default::default(),
+                },
+            ),
+        );
+
+        let rep = super::reconstruct_building(&mut doc, &super::ReconstructOptions::default());
+        assert_eq!(rep.fixtures_placed, 2);
+        assert_eq!(doc.building.fixtures.len(), 2);
+
+        let wc = doc
+            .building
+            .fixtures
+            .values()
+            .find(|f| f.kind == "wc")
+            .expect("wc placed");
+        assert!((wc.rotation_deg - 270.0).abs() < 1.0e-4);
+        assert!((wc.width_m - 0.45).abs() < 1.0e-4);
+        assert!((wc.depth_m - 0.56).abs() < 1.0e-4);
+
+        let bed = doc
+            .building
+            .fixtures
+            .values()
+            .find(|f| f.kind == "bed_double")
+            .expect("bed placed");
+        assert!((bed.rotation_deg - 270.0).abs() < 1.0e-4);
+        assert!((bed.width_m - 2.00).abs() < 1.0e-4);
+        assert!((bed.depth_m - 1.60).abs() < 1.0e-4);
+
+        // Direct test of 90 deg axis-convention alignment in orient_fixtures_against_walls
+        doc.building.fixtures.insert(
+            "WC_ROT".into(),
+            super::Fixture {
+                id: "WC_ROT".into(),
+                label: "WC_ROT".into(),
+                storey: "F0".into(),
+                kind: "wc".into(),
+                room: None,
+                position: super::Point2::new(0.50, 2.50),
+                rotation_deg: 0.0,
+                width_m: 0.56,
+                depth_m: 0.45,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        doc.building.fixtures.insert(
+            "BED_ROT".into(),
+            super::Fixture {
+                id: "BED_ROT".into(),
+                label: "BED_ROT".into(),
+                storey: "F0".into(),
+                kind: "bed_single".into(),
+                room: None,
+                position: super::Point2::new(3.80, 1.30),
+                rotation_deg: 0.0,
+                width_m: 0.90,
+                depth_m: 2.00,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        super::orient_fixtures_against_walls(&mut doc, "F0");
+        let wc_rot = &doc.building.fixtures["WC_ROT"];
+        assert!((wc_rot.width_m - 0.45).abs() < 1.0e-4 && (wc_rot.depth_m - 0.56).abs() < 1.0e-4);
+        assert!((wc_rot.rotation_deg - 270.0).abs() < 1.0e-4);
+        let bed_rot = &doc.building.fixtures["BED_ROT"];
+        assert!((bed_rot.width_m - 2.00).abs() < 1.0e-4 && (bed_rot.depth_m - 0.90).abs() < 1.0e-4);
+        assert!((bed_rot.rotation_deg - 90.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn merge_cospatial_parallel_walls_and_bridge_door_insert_wall_gaps() {
+        use crate::document::{DraftingRecord, Layer, Ref};
+
+        let mk = |id: &str, x0: f64, y0: f64, x1: f64, y1: f64, th: f64| {
+            (
+                super::Wall {
+                    id: id.into(),
+                    label: id.into(),
+                    storey: "F0".into(),
+                    axis: vec![super::Curve2::Line(super::Line2::new(
+                        super::Point2::new(x0, y0),
+                        super::Point2::new(x1, y1),
+                    ))],
+                    thickness: super::Val::from_drawing(th),
+                    base: super::Val::from_drawing(0.0),
+                    height: super::Val::from_default(2.7),
+                    exterior: super::Val::from_drawing(false),
+                    role: super::Val::from_drawing(super::WallRole::Partition),
+                    joins: vec![],
+                    refs: vec![Ref {
+                        file_version: "source".into(),
+                        sheet: None,
+                        handles: vec![id.into()],
+                        ifc_guid: None,
+                        sketchup_pid: None,
+                        pdf_paths: vec![],
+                        outline: vec![],
+                    }],
+                    lock: None,
+                },
+                "WALL".to_string(),
+            )
+        };
+
+        let mut walls = vec![
+            mk("W_LONG", 0.0, 0.0, 4.0, 0.0, 0.15),
+            mk("W_DUP", 1.0, 0.08, 4.5, 0.08, 0.10),
+        ];
+        super::merge_cospatial_parallel_walls(&mut walls);
+        assert_eq!(walls.len(), 1);
+        let ml = walls[0].0.primary_line().unwrap();
+        assert!((ml.start.x - 0.0).abs() < 1.0e-4 && (ml.end.x - 4.5).abs() < 1.0e-4);
+        assert!((walls[0].0.thickness.value - 0.205).abs() < 1.0e-4);
+        let handles: Vec<&str> = walls[0]
+            .0
+            .refs
+            .iter()
+            .flat_map(|r| r.handles.iter().map(|s| s.as_str()))
+            .collect();
+        assert!(handles.contains(&"W_LONG") && handles.contains(&"W_DUP"));
+
+        // bridge_door_insert_wall_gaps extends stub across door to perpendicular wall AND collinear stub
+        let mut doc = super::CanonicalDocument::new(crate::document::Units::M);
+        doc.building.storeys.insert(
+            "F0".into(),
+            super::Storey {
+                id: "F0".into(),
+                name: super::BilingualText::new("קרקע", "Ground"),
+                order: 0,
+                elevation: super::Val::from_drawing(0.0),
+                floor_to_floor: super::Val::from_default(3.0),
+                plan_transform: super::Transform2::identity(),
+                heights_confirmed: false,
+            },
+        );
+        doc.layers.insert(
+            "L_DOOR".into(),
+            Layer {
+                id: "L_DOOR".into(),
+                name: "A-DOOR".into(),
+                color_rgba: [255, 255, 255, 255],
+                line_weight_mm: 0.25,
+                linetype: "CONTINUOUS".into(),
+                visible: true,
+                locked: false,
+                frozen: false,
+                plottable: true,
+            },
+        );
+        let mut ins_wall = |id: &str, x0: f64, y0: f64, x1: f64, y1: f64| {
+            doc.building
+                .walls
+                .insert(id.into(), mk(id, x0, y0, x1, y1, 0.15).0);
+        };
+        ins_wall("W_STUB", 0.0, 0.0, 2.0, 0.0);
+        ins_wall("W_PERP", 3.0, -2.0, 3.0, 2.0);
+        ins_wall("W_COL_A", 0.0, 4.0, 2.0, 4.0);
+        ins_wall("W_COL_B", 2.9, 4.0, 5.0, 4.0);
+        doc.drafting.insert(
+            "D_PERP".into(),
+            DraftingRecord::new(
+                "D_PERP".into(),
+                "L_DOOR".into(),
+                super::DraftingGeometry::BlockInsert {
+                    block_name: "Door_90".into(),
+                    position: super::Point2::new(2.5, 0.0),
+                    scale_xy: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    attributes: Default::default(),
+                },
+            ),
+        );
+        doc.drafting.insert(
+            "D_COL".into(),
+            DraftingRecord::new(
+                "D_COL".into(),
+                "L_DOOR".into(),
+                super::DraftingGeometry::BlockInsert {
+                    block_name: "Door_90".into(),
+                    position: super::Point2::new(2.45, 4.0),
+                    scale_xy: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    attributes: Default::default(),
+                },
+            ),
+        );
+        super::bridge_door_insert_wall_gaps(&mut doc, "F0", 1.0);
+        let ws = doc.building.walls["W_STUB"].primary_line().unwrap();
+        assert!(
+            (ws.end.x - 3.0).abs() < 1.0e-4,
+            "expected end.x=3.0, got {}",
+            ws.end.x
+        );
+        let wc = doc.building.walls["W_COL_A"].primary_line().unwrap();
+        let wcb = doc.building.walls["W_COL_B"].primary_line().unwrap();
+        assert!(
+            (wc.end.x - 2.9).abs() < 1.0e-4 || (wcb.start.x - 2.0).abs() < 1.0e-4,
+            "expected collinear door gap bridged, got W_COL_A.end.x={}, W_COL_B.start.x={}",
+            wc.end.x,
+            wcb.start.x
+        );
     }
 }

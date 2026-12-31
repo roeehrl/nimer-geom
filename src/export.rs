@@ -122,8 +122,8 @@ pub struct DisplayList {
 /// `ComponentInstance`s, and compiles both 2D and 3D GPU batches into a `DisplayList`.
 pub fn compile_display_list(doc: &CanonicalDocument) -> DisplayList {
     let mut elements: Vec<ElementIndexEntry> = Vec::new();
-    let mut batches_2d_map: BTreeMap<(Id, String), Batch2D> = BTreeMap::new();
-    let mut batches_3d_map: BTreeMap<(Option<Id>, String), Batch3D> = BTreeMap::new();
+    let mut batches_2d: Vec<Batch2D> = Vec::new();
+    let mut batches_3d: Vec<Batch3D> = Vec::new();
     let mut global_bounds = BBox3::empty();
     let mut next_pick_id: u32 = 1;
 
@@ -143,21 +143,42 @@ pub fn compile_display_list(doc: &CanonicalDocument) -> DisplayList {
             .map(|l| l.linetype.clone())
             .unwrap_or_else(|| "CONTINUOUS".into());
 
-        let batch = batches_2d_map
-            .entry((rec.layer_id.clone(), style.clone()))
-            .or_insert_with(|| Batch2D {
-                layer_id: rec.layer_id.clone(),
-                style,
-                lines_xy: Vec::new(),
-                line_colors: Vec::new(),
-                line_widths: Vec::new(),
-                dash_params: [0.0, 0.0],
-                arcs: Vec::new(),
-                triangles_xy: Vec::new(),
-                triangle_colors: Vec::new(),
-                glyphs: Vec::new(),
-                pick_ids: Vec::new(),
-            });
+        let mut b2_idx = 0usize;
+        let mut found_2d = false;
+        while b2_idx < batches_2d.len() {
+            match batches_2d[b2_idx]
+                .layer_id
+                .as_str()
+                .cmp(rec.layer_id.as_str())
+                .then_with(|| batches_2d[b2_idx].style.as_str().cmp(style.as_str()))
+            {
+                core::cmp::Ordering::Equal => {
+                    found_2d = true;
+                    break;
+                }
+                core::cmp::Ordering::Greater => break,
+                core::cmp::Ordering::Less => b2_idx += 1,
+            }
+        }
+        if !found_2d {
+            batches_2d.insert(
+                b2_idx,
+                Batch2D {
+                    layer_id: rec.layer_id.clone(),
+                    style,
+                    lines_xy: Vec::new(),
+                    line_colors: Vec::new(),
+                    line_widths: Vec::new(),
+                    dash_params: [0.0, 0.0],
+                    arcs: Vec::new(),
+                    triangles_xy: Vec::new(),
+                    triangle_colors: Vec::new(),
+                    glyphs: Vec::new(),
+                    pick_ids: Vec::new(),
+                },
+            );
+        }
+        let batch = &mut batches_2d[b2_idx];
 
         let mut e_bounds = BBox3::empty();
         let push_curve = |c: &Curve2, b: &mut Batch2D, eb: &mut BBox3| match c {
@@ -318,7 +339,7 @@ pub fn compile_display_list(doc: &CanonicalDocument) -> DisplayList {
             body.storey_id.clone(),
             &body.default_material,
             pick_id,
-            &mut batches_3d_map,
+            &mut batches_3d,
         );
         elements.push(ElementIndexEntry {
             pick_id,
@@ -343,8 +364,8 @@ pub fn compile_display_list(doc: &CanonicalDocument) -> DisplayList {
     DisplayList {
         version_hash: doc.version_hash(),
         bounds: global_bounds.finalize_or_zero(),
-        batches_2d: batches_2d_map.into_values().collect(),
-        batches_3d: batches_3d_map.into_values().collect(),
+        batches_2d,
+        batches_3d,
         elements,
     }
 }
@@ -753,7 +774,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 "mat_furn_wood",
             );
         }
-        "coffee_table" | "dining_table" | "desk" => {
+        "coffee_table" | "dining_table" => {
             let h = if fx.kind == "coffee_table" {
                 0.42
             } else {
@@ -780,6 +801,47 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 0.055,
                 elev,
                 elev + h - 0.04,
+                "mat_furn_wood",
+            );
+        }
+        "desk" => {
+            // Tabletop and side leg panels
+            for (x0, x1, z0, z1) in [
+                (-hw, hw, elev + 0.71, elev + 0.75),
+                (-hw, -hw + 0.04, elev, elev + 0.71),
+                (hw - 0.04, hw, elev, elev + 0.71),
+            ] {
+                add_oriented_box(&mut fs, c, rot, x0, x1, -hd, hd, z0, z1, "mat_furn_wood");
+            }
+            // Tucked desk chair centered at local y = hd + 0.22 (seat y = hd+0.02..hd+0.42)
+            let rad = rot.to_radians();
+            let chair_c = c + Vec2::new(-d_sin(rad), d_cos(rad)).scale(hd + 0.22);
+            for (ly0, z0, z1) in [
+                (-0.20, elev + 0.43, elev + 0.47),
+                (0.16, elev + 0.47, elev + 0.84),
+            ] {
+                add_oriented_box(
+                    &mut fs,
+                    chair_c,
+                    rot,
+                    -0.22,
+                    0.22,
+                    ly0,
+                    0.20,
+                    z0,
+                    z1,
+                    "mat_furn_fabric",
+                );
+            }
+            add_four_legs(
+                &mut fs,
+                chair_c,
+                rot,
+                0.20,
+                0.18,
+                0.04,
+                elev,
+                elev + 0.43,
                 "mat_furn_wood",
             );
         }
@@ -1492,9 +1554,13 @@ fn collect_3d_bodies(doc: &CanonicalDocument, storey_filter: Option<&str>) -> Ve
                 .map(|w| w.height.value)
                 .fold(0.0_f64, f64::max);
             // On a dedicated Roof parapet storey (walls <= 1.25 m or named Roof/גג with low/no walls),
-            // seat the flat roof slab flush at `elev` inside the parapet walls rather than floating at `elev + ftf`.
+            // avoid Z-fighting at `elev` by sitting on `elev` when parapets cover `roof_th`, else 1 cm proud below `elev`.
             let z_bot = if max_wall_h <= 1.25 && (is_roof_named || max_wall_h > 0.0) {
-                elev - roof_th
+                if max_wall_h >= roof_th {
+                    elev
+                } else {
+                    elev - roof_th + 0.01
+                }
             } else if max_wall_h > 1.25 {
                 elev + max_wall_h - roof_th
             } else {
@@ -2219,25 +2285,99 @@ fn append_faceset_to_batches_3d(
     storey_id: Option<Id>,
     default_material: &str,
     pick_id: u32,
-    batches: &mut BTreeMap<(Option<Id>, String), Batch3D>,
+    batches: &mut Vec<Batch3D>,
 ) {
+    // Collect undirected outer-loop edges using compact gap-sort + binary search
+    // to avoid BTreeMap/driftsort monomorphization bloat in WASM.
+    let mut raw_edges: Vec<(u32, u32, [f64; 3])> = Vec::new();
+    for face in fs.faces.values() {
+        let Some(nn) = face.plane.normal.normalized() else {
+            continue;
+        };
+        let loop_len = face.outer_loop.len();
+        for i in 0..loop_len {
+            let va = face.outer_loop[i];
+            let vb = face.outer_loop[(i + 1) % loop_len];
+            raw_edges.push((va.min(vb), va.max(vb), [nn.x, nn.y, nn.z]));
+        }
+    }
+    let mut gap = 1usize;
+    while gap < raw_edges.len() / 3 {
+        gap = gap * 3 + 1;
+    }
+    while gap >= 1 {
+        for i in gap..raw_edges.len() {
+            let item = raw_edges[i];
+            let mut j = i;
+            while j >= gap && (raw_edges[j - gap].0, raw_edges[j - gap].1) > (item.0, item.1) {
+                raw_edges[j] = raw_edges[j - gap];
+                j -= gap;
+            }
+            raw_edges[j] = item;
+        }
+        gap /= 3;
+    }
+    let mut pending_edges: Vec<(u32, u32, bool)> = Vec::new();
+    let mut idx = 0;
+    while idx < raw_edges.len() {
+        let key = (raw_edges[idx].0, raw_edges[idx].1);
+        let mut end = idx + 1;
+        while end < raw_edges.len() && (raw_edges[end].0, raw_edges[end].1) == key {
+            end += 1;
+        }
+        let run = &raw_edges[idx..end];
+        let mut is_coplanar = false;
+        'pair: for (a, ea) in run.iter().enumerate() {
+            let n0 = ea.2;
+            for eb in &run[a + 1..] {
+                let n1 = eb.2;
+                if n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2] >= 0.985 {
+                    is_coplanar = true;
+                    break 'pair;
+                }
+            }
+        }
+        if !is_coplanar {
+            pending_edges.push((key.0, key.1, false));
+        }
+        idx = end;
+    }
+
     for (&fid, face) in &fs.faces {
-        let mat = face
-            .front_material
-            .clone()
-            .unwrap_or_else(|| default_material.to_string());
-        let batch = batches
-            .entry((storey_id.clone(), mat.clone()))
-            .or_insert_with(|| Batch3D {
-                storey_id: storey_id.clone(),
-                material_id: mat,
-                positions_f32: Vec::new(),
-                normals_f32: Vec::new(),
-                uvs_f32: Vec::new(),
-                indices_u32: Vec::new(),
-                edge_indices_u32: Vec::new(),
-                pick_ids_u32: Vec::new(),
-            });
+        let mat = face.front_material.as_deref().unwrap_or(default_material);
+        let mut b_idx = 0usize;
+        let mut found = false;
+        while b_idx < batches.len() {
+            match batches[b_idx]
+                .storey_id
+                .as_deref()
+                .cmp(&storey_id.as_deref())
+                .then_with(|| batches[b_idx].material_id.as_str().cmp(mat))
+            {
+                core::cmp::Ordering::Equal => {
+                    found = true;
+                    break;
+                }
+                core::cmp::Ordering::Greater => break,
+                core::cmp::Ordering::Less => b_idx += 1,
+            }
+        }
+        if !found {
+            batches.insert(
+                b_idx,
+                Batch3D {
+                    storey_id: storey_id.clone(),
+                    material_id: mat.to_string(),
+                    positions_f32: Vec::new(),
+                    normals_f32: Vec::new(),
+                    uvs_f32: Vec::new(),
+                    indices_u32: Vec::new(),
+                    edge_indices_u32: Vec::new(),
+                    pick_ids_u32: Vec::new(),
+                },
+            );
+        }
+        let batch = &mut batches[b_idx];
 
         let n = face.plane.normal;
         let tris = fs.triangulate_face(fid);
@@ -2263,13 +2403,32 @@ fn append_faceset_to_batches_3d(
             }
         }
 
-        // Hard crease edges (`!edge.soft`)
+        // Emit each kept undirected crease edge once
         let loop_len = face.outer_loop.len();
         for i in 0..loop_len {
             let va = face.outer_loop[i];
             let vb = face.outer_loop[(i + 1) % loop_len];
-            if let (Some(&ia), Some(&ib)) = (local_vmap.get(&va), local_vmap.get(&vb)) {
-                batch.edge_indices_u32.extend_from_slice(&[ia, ib]);
+            let key = (va.min(vb), va.max(vb));
+            let mut lo = 0usize;
+            let mut hi = pending_edges.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let mk = (pending_edges[mid].0, pending_edges[mid].1);
+                match mk.cmp(&key) {
+                    core::cmp::Ordering::Less => lo = mid + 1,
+                    core::cmp::Ordering::Greater => hi = mid,
+                    core::cmp::Ordering::Equal => {
+                        if !pending_edges[mid].2 {
+                            if let (Some(&ia), Some(&ib)) =
+                                (local_vmap.get(&va), local_vmap.get(&vb))
+                            {
+                                batch.edge_indices_u32.extend_from_slice(&[ia, ib]);
+                                pending_edges[mid].2 = true;
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         }
     }

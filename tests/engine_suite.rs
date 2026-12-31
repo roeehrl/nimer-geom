@@ -2870,13 +2870,13 @@ fn test_61_flat_roof_on_roof_parapet_storey_seats_at_elevation() {
         .find(|e| e.entity_id == "RF_FLAT")
         .expect("flat roof element");
     assert!(
-        (rf.base_z - 5.78).abs() < 1e-6,
-        "flat roof on Roof parapet storey should sit at elev - 0.22 = 5.78 (not 8.43), got {}",
+        (rf.base_z - 6.0).abs() < 1e-6,
+        "flat roof on Roof parapet storey with parapet >= 0.22 m should sit at elev = 6.00 (no Z-fighting), got {}",
         rf.base_z
     );
     assert!(
-        (rf.bbox.max[2] - 6.0).abs() < 1e-6,
-        "flat roof top on Roof parapet storey should sit flush at elev = 6.00, got {}",
+        (rf.bbox.max[2] - 6.22).abs() < 1e-6,
+        "flat roof top on Roof parapet storey should sit at elev + 0.22 = 6.22, got {}",
         rf.bbox.max[2]
     );
 }
@@ -2953,5 +2953,166 @@ fn test_62_roof_on_habitable_storey_with_full_walls_seats_on_wall_tops() {
         (rf.bbox.max[2] - 5.80).abs() < 1e-6,
         "roof top should sit flush with wall tops at elev + 2.80 = 5.80, got {}",
         rf.bbox.max[2]
+    );
+}
+
+#[test]
+fn test_63_desk_mesh_includes_chair_and_coplanar_edges_suppressed() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "F0".into(),
+        Storey {
+            id: "F0".into(),
+            name: BilingualText::new("קרקע", "Ground"),
+            order: 0,
+            elevation: Val::from_drawing(0.0),
+            floor_to_floor: Val::from_default(3.0),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: false,
+        },
+    );
+    doc.building.fixtures.insert(
+        "DESK1".into(),
+        nimer_geom::document::Fixture {
+            id: "DESK1".into(),
+            label: "DESK1".into(),
+            storey: "F0".into(),
+            kind: "desk".into(),
+            room: None,
+            position: Point2::new(2.0, 2.0),
+            rotation_deg: 0.0,
+            width_m: 1.20,
+            depth_m: 0.60,
+            height_m: None,
+            sill_m: 0.0,
+        },
+    );
+    // Free shape with two coplanar triangles sharing diagonal (0,0,0)-(1,1,0)
+    let mut fs = FaceSet::new();
+    fs.add_face_from_points(
+        &[
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+        ],
+        &[],
+        Some("mat_slab".into()),
+        1.0e-5,
+    );
+    fs.add_face_from_points(
+        &[
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ],
+        &[],
+        Some("mat_slab".into()),
+        1.0e-5,
+    );
+    doc.shapes.insert(
+        "COPLANAR".into(),
+        nimer_geom::document::FreeShape {
+            id: "COPLANAR".into(),
+            label: "COPLANAR".into(),
+            storey: Some("F0".into()),
+            faces: fs,
+            smart: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    let dl = compile_display_list(&doc);
+    let desk = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "DESK1")
+        .expect("desk element");
+    assert!(
+        desk.bbox.max[1] >= 2.71,
+        "desk bbox should include tucked chair past y=2.72, got max_y={}",
+        desk.bbox.max[1]
+    );
+    assert!(
+        (desk.bbox.max[2] - 0.84).abs() < 1e-4,
+        "desk bbox should reach chair backrest height 0.84, got {}",
+        desk.bbox.max[2]
+    );
+    let fabric_batch = dl
+        .batches_3d
+        .iter()
+        .find(|b| b.material_id == "mat_furn_fabric")
+        .expect("desk chair fabric batch");
+    assert!(fabric_batch.indices_u32.len() >= 72);
+
+    // Coplanar quad: 4 unique outer edges = 8 indices, diagonal suppressed
+    let slab_batch = dl
+        .batches_3d
+        .iter()
+        .find(|b| b.material_id == "mat_slab")
+        .expect("coplanar slab batch");
+    assert_eq!(
+        slab_batch.edge_indices_u32.len(),
+        8,
+        "expected only 4 outer edges (8 indices) with shared diagonal suppressed"
+    );
+    // Wooden box edges are emitted once each (12 edges per box = 24 indices)
+    let wood_batch = dl
+        .batches_3d
+        .iter()
+        .find(|b| b.material_id == "mat_furn_wood")
+        .expect("desk wood batch");
+    // 3 desk boxes (top + 2 flush leg panels) + 4 chair legs = 7 boxes * 12 edges,
+    // minus 4 coplanar/shared tabletop-to-leg seam edges = 80 unique edges (160 indices)
+    assert_eq!(wood_batch.edge_indices_u32.len(), 160);
+}
+
+#[test]
+fn test_64_flat_roof_on_roof_storey_without_parapet_sits_1cm_proud() {
+    let mut doc = CanonicalDocument::new(Units::M);
+    doc.building.storeys.insert(
+        "RF_LVL".into(),
+        Storey {
+            id: "RF_LVL".into(),
+            name: BilingualText::new("גג", "Roof"),
+            order: 2,
+            elevation: Val::from_drawing(6.0),
+            floor_to_floor: Val::from_drawing(2.65),
+            plan_transform: Transform2::identity(),
+            heights_confirmed: true,
+        },
+    );
+    doc.building.roofs.insert(
+        "RF_LOW".into(),
+        nimer_geom::document::Roof {
+            id: "RF_LOW".into(),
+            label: "LowRoof".into(),
+            storey: "RF_LVL".into(),
+            outline: vec![Curve2::Polyline(Polyline2::from_points(
+                &[
+                    Point2::new(0.0, 0.0),
+                    Point2::new(6.0, 0.0),
+                    Point2::new(6.0, 5.0),
+                    Point2::new(0.0, 5.0),
+                ],
+                true,
+            ))],
+            form: nimer_geom::document::RoofForm::Flat,
+            pitch: None,
+            refs: Vec::new(),
+            lock: None,
+        },
+    );
+
+    let dl = compile_display_list(&doc);
+    let rf = dl
+        .elements
+        .iter()
+        .find(|e| e.entity_id == "RF_LOW")
+        .expect("roof element");
+    assert!(
+        (rf.base_z - 5.79).abs() < 1e-6,
+        "roof without parapet should sit at elev - 0.22 + 0.01 = 5.79, got {}",
+        rf.base_z
     );
 }
