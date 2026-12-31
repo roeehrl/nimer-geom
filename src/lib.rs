@@ -15,6 +15,7 @@ pub mod oplog;
 pub mod radial3d;
 pub mod reconstruct;
 pub mod registries;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod schema_gen;
 pub mod solver;
 
