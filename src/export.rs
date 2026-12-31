@@ -530,6 +530,8 @@ fn fixture_primary_material_and_height(kind: &str) -> (&'static str, f64) {
         ("sink", "mat_sanitary_porcelain", 880),
         ("washer", "mat_sanitary_porcelain", 850),
         ("shower", "mat_glass", 1950),
+        ("tank", "mat_appliance_steel", 1800),
+        ("equipment", "mat_appliance_steel", 1200),
         ("column", "mat_wall_structural", 3000),
         ("beam", "mat_wall_structural", 3000),
         ("facade_panel", "mat_facade_dark", 1200),
@@ -1270,7 +1272,8 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 add_oriented_box(&mut fs, c, rot, x0, x1, y0, y1, z0, z1, mat);
             }
         }
-        _ => {
+        "tank" | "equipment" => {
+            let eh = fx.height_m.unwrap_or(1.40).clamp(0.45, 2.60);
             add_oriented_box(
                 &mut fs,
                 c,
@@ -1280,7 +1283,37 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 -hd,
                 hd,
                 elev,
-                elev + 0.75,
+                elev + eh,
+                "mat_appliance_steel",
+            );
+        }
+        "cabinet" => {
+            let ch = fx.height_m.unwrap_or(0.85).clamp(0.35, 2.60);
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + ch,
+                "mat_kitchen_cabinet",
+            );
+        }
+        _ => {
+            let fh = fx.height_m.unwrap_or(0.75).clamp(0.35, 2.40);
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -hw,
+                hw,
+                -hd,
+                hd,
+                elev,
+                elev + fh,
                 "mat_furn_wood",
             );
         }
