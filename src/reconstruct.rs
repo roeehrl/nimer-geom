@@ -394,9 +394,10 @@ pub fn reconstruct_building(
     });
 
     // 3. Merge cospatial parallel duplicate walls, bridge collinear gaps across hosted openings
-    //    (0.42..4.20 m), and heal L/T corners.
+    //    (0.42..4.20 m), heal L/T corners, and re-merge any duplicates produced by bridging.
     merge_cospatial_parallel_walls(&mut created_walls);
     bridge_collinear_wall_gaps(&mut created_walls);
+    merge_cospatial_parallel_walls(&mut created_walls);
     heal_wall_centerline_corners(&mut created_walls);
 
     let mut wall_layer_map: BTreeMap<Id, String> = BTreeMap::new();
@@ -421,7 +422,7 @@ pub fn reconstruct_building(
         scale_xy,
         rot_rad,
         oriented_size_m,
-        world_bbox_m,
+        world_bbox_m: _,
         front_dir_xy,
         is_shower_symbol,
         plan_block: _,
@@ -455,38 +456,29 @@ pub fn reconstruct_building(
             if let (Some([fx, fy]), Some((lfx, lfy))) =
                 (front_dir_xy, fixture_local_front(fix_kind))
             {
-                let world_front_angle = crate::math::d_atan2(fy, fx);
-                let local_front_angle = crate::math::d_atan2(lfy, lfx);
-                rotation_deg = normalize_zero(
-                    (world_front_angle - local_front_angle)
-                        .to_degrees()
-                        .rem_euclid(360.0),
-                );
-                let rem90 = rotation_deg.rem_euclid(90.0);
-                let axis_aligned = rem90 <= 5.0 || rem90 >= 85.0;
-                if let Some([bx0, by0, bx1, by1]) = world_bbox_m.filter(|_| axis_aligned) {
-                    let bw = (bx1 - bx0).abs();
-                    let bd = (by1 - by0).abs();
-                    if bw >= 0.05 && bd >= 0.05 {
-                        let quad = ((rotation_deg / 90.0).round() as i32).rem_euclid(4);
-                        let (lw, ld) = if quad % 2 == 0 { (bw, bd) } else { (bd, bw) };
-                        fw = lw.clamp(0.25, 4.5);
-                        fd = ld.clamp(0.12, 3.5);
+                // Quantize skewed centroid-derived front_dir_xy onto the block's 4 cardinal axes.
+                let base_deg = rot_rad.to_degrees();
+                let mut best_k = 0_i32;
+                let mut best_dot = f64::NEG_INFINITY;
+                for k in 0..4_i32 {
+                    let ang = (base_deg + (k as f64) * 90.0).to_radians();
+                    let dot = d_cos(ang) * fx + d_sin(ang) * fy;
+                    if dot > best_dot {
+                        best_dot = dot;
+                        best_k = k;
                     }
-                } else if oriented_size_m.is_some() {
-                    let (s, c) = (d_sin(rot_rad), d_cos(rot_rad));
-                    let swap = if lfy.abs() > 0.5 {
-                        (c * fx + s * fy).abs() > 0.707
-                    } else if lfx.abs() > 0.5 {
-                        (-s * fx + c * fy).abs() > 0.707
-                    } else {
-                        false
-                    };
-                    if swap {
-                        std::mem::swap(&mut fw, &mut fd);
-                        fw = fw.clamp(0.25, 4.5);
-                        fd = fd.clamp(0.12, 3.5);
-                    }
+                }
+                let snapped_front_deg = base_deg + (best_k as f64) * 90.0;
+                let local_front_deg = crate::math::d_atan2(lfy, lfx).to_degrees();
+                rotation_deg =
+                    normalize_zero((snapped_front_deg - local_front_deg).rem_euclid(360.0));
+                if oriented_size_m.is_some()
+                    && ((lfy.abs() > 0.5 && best_k % 2 == 0)
+                        || (lfx.abs() > 0.5 && best_k % 2 == 1))
+                {
+                    std::mem::swap(&mut fw, &mut fd);
+                    fw = fw.clamp(0.25, 4.5);
+                    fd = fd.clamp(0.12, 3.5);
                 }
             }
             doc.building.fixtures.insert(
@@ -1364,17 +1356,8 @@ fn bridge_door_insert_wall_gaps_from_inserts(
         if !(0.55..=2.40).contains(&width) {
             continue;
         }
-        let pos = ins.pos;
+        let mut pos = ins.pos;
         let op_dir = opening_dir(ins.oriented_size_m, ins.rot_rad);
-        let covered = doc.building.walls.values().any(|w| {
-            w.storey == storey_id
-                && w.primary_line()
-                    .map(|l| l.project(pos).1.distance(pos) <= 0.25)
-                    .unwrap_or(false)
-        });
-        if covered {
-            continue;
-        }
         let wall_snap: Vec<(Id, Line2, Vec2)> = doc
             .building
             .walls
@@ -1387,7 +1370,8 @@ fn bridge_door_insert_wall_gaps_from_inserts(
             })
             .collect();
 
-        // Pick best open endpoint aligned within ~25 deg (cos 25 deg ~= 0.906)
+        // Pick best open endpoint aligned within ~25 deg; use world_bbox_m min-perp & tangent center
+        // so perpendicular door-swing extent does not push hinged doors off the host wall.
         let mut best_ep: Option<(usize, bool, f64, f64)> = None;
         for (idx, (_, line, dir)) in wall_snap.iter().enumerate() {
             if let Some(od) = op_dir {
@@ -1395,22 +1379,56 @@ fn bridge_door_insert_wall_gaps_from_inserts(
                     continue;
                 }
             }
-            let perp = (pos - line.start).cross(*dir).abs();
-            if perp > 0.25 {
+            let (perp, probe_pos) = if let Some([bx0, by0, bx1, by1]) = ins.world_bbox_m {
+                let corners = [
+                    Point2::new(bx0, by0),
+                    Point2::new(bx1, by0),
+                    Point2::new(bx1, by1),
+                    Point2::new(bx0, by1),
+                ];
+                let (mut s_lo, mut s_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut n_lo, mut n_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for c in corners {
+                    let s = (c - line.start).dot(*dir);
+                    let n = (c - line.start).cross(*dir);
+                    s_lo = s_lo.min(s);
+                    s_hi = s_hi.max(s);
+                    n_lo = n_lo.min(n);
+                    n_hi = n_hi.max(n);
+                }
+                let min_p = if n_lo <= 0.0 && n_hi >= 0.0 {
+                    0.0
+                } else {
+                    n_lo.abs().min(n_hi.abs())
+                };
+                let mid = (line.start + dir.scale(0.5 * (s_lo + s_hi))).normalized();
+                (min_p, mid)
+            } else {
+                ((ins.pos - line.start).cross(*dir).abs(), ins.pos)
+            };
+            if perp > 0.28 {
+                continue;
+            }
+            let covered = wall_snap
+                .iter()
+                .any(|(_, wl, _)| wl.project(probe_pos).1.distance(probe_pos) <= 0.25);
+            if covered {
                 continue;
             }
             for (is_end, end_pt, outward) in
                 [(true, line.end, *dir), (false, line.start, dir.scale(-1.0))]
             {
-                let along = (pos - end_pt).dot(outward);
+                let along = (probe_pos - end_pt).dot(outward);
                 if (0.0..=1.35).contains(&along) {
                     let score = along + perp * 2.0;
                     if best_ep.map(|b| score < b.3).unwrap_or(true) {
+                        pos = probe_pos;
                         best_ep = Some((idx, is_end, along, score));
                     }
                 }
             }
         }
+        let _ = pos;
         let Some((src_idx, is_end, along, _)) = best_ep else {
             continue;
         };
@@ -1527,6 +1545,36 @@ fn bridge_collinear_wall_gaps(walls: &mut Vec<(Wall, String)>) {
                     continue; // overlapping segments are already contiguous
                 };
                 if (0.02..=4.20).contains(&gap) {
+                    let (gap_lo, gap_hi) = if j_lo > len_i {
+                        (len_i, j_lo)
+                    } else {
+                        (j_hi, 0.0)
+                    };
+                    // Never leapfrog over an intervening collinear wall inside the gap.
+                    let has_intervening = (0..n).any(|k| {
+                        if k == i || k == j {
+                            return false;
+                        }
+                        let Some(lk) = walls[k].0.primary_line() else {
+                            return false;
+                        };
+                        let Some(dk) = lk.direction() else {
+                            return false;
+                        };
+                        if dir_i.cross(dk).abs() > 0.20 {
+                            return false;
+                        }
+                        let mk = lk.start.midpoint(lk.end);
+                        if (mk - li.start).cross(dir_i).abs() > 0.20 {
+                            return false;
+                        }
+                        let ka = (lk.start - li.start).dot(dir_i);
+                        let kb = (lk.end - li.start).dot(dir_i);
+                        kb.max(ka) > gap_lo + 0.05 && ka.min(kb) < gap_hi - 0.05
+                    });
+                    if has_intervening {
+                        continue;
+                    }
                     let span_lo = j_lo.min(0.0);
                     let span_hi = j_hi.max(len_i);
                     let new_start = (li.start + dir_i.scale(span_lo)).normalized();
@@ -1622,16 +1670,37 @@ fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
     if wall_lines.is_empty() {
         return;
     }
+    let focals: Vec<(String, Point2)> = doc
+        .building
+        .fixtures
+        .values()
+        .filter(|f| {
+            f.storey == storey_id
+                && matches!(
+                    f.kind.as_str(),
+                    "coffee_table" | "tv" | "media_console" | "rug"
+                )
+        })
+        .map(|f| (f.kind.clone(), f.position))
+        .collect();
+    let seg_blocks = |a: Point2, b: Point2| -> bool {
+        let ab = b - a;
+        wall_lines.iter().any(|&w| {
+            let cd = w.end - w.start;
+            let denom = ab.x * cd.y - ab.y * cd.x;
+            if denom.abs() < 1.0e-9 {
+                return false;
+            }
+            let ac = w.start - a;
+            let t = (ac.x * cd.y - ac.y * cd.x) / denom;
+            let u = (ac.x * ab.y - ac.y * ab.x) / denom;
+            (0.03..=0.97).contains(&t) && (0.0..=1.0).contains(&u)
+        })
+    };
     for fx in doc.building.fixtures.values_mut() {
         if fx.storey != storey_id {
             continue;
         }
-        let (lfx, lfy) = match fx.kind.as_str() {
-            "bed_single" | "bed_double" | "bed" => (1.0, 0.0),
-            "wc" | "toilet" | "washer" => (0.0, 1.0),
-            "wardrobe" => (0.0, -1.0),
-            _ => continue,
-        };
         let nearest = |origin: Point2, dir: Vec2| -> f64 {
             let mut best = 99.0_f64;
             for &seg in &wall_lines {
@@ -1649,6 +1718,43 @@ fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
             }
             best
         };
+        if fx.kind == "shower" {
+            let mut best_k = 0_i32;
+            let mut best_score = i32::MIN;
+            for k in 0..4_i32 {
+                let deg = (fx.rotation_deg + (k as f64) * 90.0).rem_euclid(360.0);
+                let rad = deg.to_radians();
+                let ux = Vec2::new(d_cos(rad), d_sin(rad));
+                let uy = Vec2::new(-d_sin(rad), d_cos(rad));
+                let hw = 0.5 * if k % 2 == 0 { fx.width_m } else { fx.depth_m };
+                let hd = 0.5 * if k % 2 == 0 { fx.depth_m } else { fx.width_m };
+                let dm_x = nearest(fx.position - ux.scale(hw), ux.scale(-1.0));
+                let dp_x = nearest(fx.position + ux.scale(hw), ux);
+                let dm_y = nearest(fx.position - uy.scale(hd), uy.scale(-1.0));
+                let dp_y = nearest(fx.position + uy.scale(hd), uy);
+                let score = (dm_x <= 0.45) as i32
+                    + (dm_y <= 0.45) as i32
+                    + (dp_x > 0.45) as i32
+                    + (dp_y > 0.45) as i32
+                    - (dp_x < 0.16) as i32 * 2
+                    - (dp_y < 0.16) as i32 * 2;
+                if score > best_score {
+                    best_score = score;
+                    best_k = k;
+                }
+            }
+            if best_k != 0 {
+                fx.rotation_deg =
+                    normalize_zero((fx.rotation_deg + (best_k as f64) * 90.0).rem_euclid(360.0));
+                if best_k % 2 == 1 {
+                    std::mem::swap(&mut fx.width_m, &mut fx.depth_m);
+                }
+            }
+            continue;
+        }
+        let Some((lfx, lfy)) = fixture_local_front(&fx.kind) else {
+            continue;
+        };
         let world_front = |deg: f64| -> Vec2 {
             let rad = deg.to_radians();
             let (s, c) = (d_sin(rad), d_cos(rad));
@@ -1656,6 +1762,9 @@ fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
         };
         let needs_axis_swap = match fx.kind.as_str() {
             "wc" | "toilet" => fx.width_m > fx.depth_m * 1.12,
+            "sofa" => fx.width_m > fx.depth_m * 1.15,
+            "tv" => fx.width_m > 0.40 && fx.width_m > fx.depth_m * 1.50,
+            "wardrobe" | "desk" | "vanity_sink" => fx.depth_m > fx.width_m * 1.15,
             "bed_single" | "bed_double" | "bed" => {
                 fx.depth_m > fx.width_m * 1.15 && !(fx.kind == "bed_double" && fx.width_m >= 1.85)
             }
@@ -1691,6 +1800,28 @@ fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
             };
         }
         let fdir = world_front(fx.rotation_deg);
+        if matches!(fx.kind.as_str(), "sofa" | "armchair") {
+            let mut score = 0.0_f64;
+            for (fk, fp) in &focals {
+                let d = fp.distance(fx.position);
+                let w = match fk.as_str() {
+                    "coffee_table" if (0.30..=2.40).contains(&d) => 3.0,
+                    "tv" | "media_console" if (0.70..=5.20).contains(&d) => 2.5,
+                    "rug" if (0.15..=2.50).contains(&d) => 1.5,
+                    _ => continue,
+                };
+                let dot = (*fp - fx.position).dot(fdir) / d.max(1.0e-6);
+                if dot.abs() >= 0.45 && !seg_blocks(fx.position, *fp) {
+                    score += w * dot;
+                }
+            }
+            if score.abs() >= 0.8 {
+                if score < 0.0 {
+                    fx.rotation_deg = normalize_zero((fx.rotation_deg + 180.0).rem_euclid(360.0));
+                }
+                continue;
+            }
+        }
         let half_front = if lfx.abs() > 0.5 {
             fx.width_m * 0.5
         } else {
@@ -1698,7 +1829,7 @@ fn orient_fixtures_against_walls(doc: &mut CanonicalDocument, storey_id: &str) {
         };
         let front_edge = fx.position + fdir.scale(half_front);
         let back_edge = fx.position - fdir.scale(half_front);
-        if nearest(front_edge, fdir) < 0.25 && nearest(back_edge, fdir.scale(-1.0)) > 0.45 {
+        if nearest(front_edge, fdir) < 0.30 && nearest(back_edge, fdir.scale(-1.0)) > 0.50 {
             fx.rotation_deg = normalize_zero((fx.rotation_deg + 180.0).rem_euclid(360.0));
         }
     }
@@ -1835,10 +1966,10 @@ fn default_fixture_size(kind: &str) -> (f64, f64) {
         ("bed_double", 200, 160),
         ("bed_single", 190, 90),
         ("wardrobe", 180, 60),
-        ("sofa", 205, 85),
-        ("armchair", 90, 85),
+        ("sofa", 85, 205),
+        ("armchair", 85, 90),
         ("chair", 46, 48),
-        ("tv", 120, 12),
+        ("tv", 12, 120),
         ("media_console", 180, 42),
         ("coffee_table", 110, 65),
         ("dining_table", 140, 85),
@@ -1865,8 +1996,9 @@ fn default_fixture_size(kind: &str) -> (f64, f64) {
 
 fn fixture_local_front(kind: &str) -> Option<(f64, f64)> {
     match kind {
-        "wc" | "toilet" | "washer" | "basin" | "vanity_sink" | "desk" => Some((0.0, 1.0)),
-        "bed_single" | "bed_double" | "bed" => Some((1.0, 0.0)),
+        "wc" | "toilet" | "washer" | "basin" | "vanity_sink" | "desk" | "refrigerator"
+        | "kitchen_sink" => Some((0.0, 1.0)),
+        "bed_single" | "bed_double" | "bed" | "sofa" | "armchair" | "chair" => Some((1.0, 0.0)),
         "wardrobe" => Some((0.0, -1.0)),
         _ => None,
     }
@@ -3916,7 +4048,7 @@ mod tests {
             .expect("dining table in display list");
         assert!(meta.bbox.min[0] >= 2.09 && meta.bbox.max[0] <= 3.91);
         assert!(meta.bbox.min[1] >= 1.39 && meta.bbox.max[1] <= 2.61);
-        assert!((meta.bbox.max[2] - 0.84).abs() < 0.01);
+        assert!((meta.bbox.max[2] - 0.86).abs() < 0.01);
         let fabric_indices: usize = dl
             .batches_3d
             .iter()
@@ -3936,5 +4068,153 @@ mod tests {
             super::classify_fixture_block("*u458", "sanit", 1.475, 0.825, &[], false, false),
             Some("vanity_sink")
         );
+    }
+
+    #[test]
+    fn desk_chairs_stay_inside_footprint_and_orient_sofa_and_shower() {
+        let mut doc = super::CanonicalDocument::new(crate::document::Units::M);
+        doc.building.storeys.insert(
+            "F0".into(),
+            super::Storey {
+                id: "F0".into(),
+                name: super::BilingualText::new("קרקע", "Ground"),
+                order: 0,
+                elevation: super::Val::from_drawing(0.0),
+                floor_to_floor: super::Val::from_drawing(3.0),
+                plan_transform: super::Transform2::identity(),
+                heights_confirmed: false,
+            },
+        );
+        let mk_wall = |id: &str, x0: f64, y0: f64, x1: f64, y1: f64| super::Wall {
+            id: id.into(),
+            label: id.into(),
+            storey: "F0".into(),
+            axis: vec![super::Curve2::Line(super::Line2::new(
+                super::Point2::new(x0, y0),
+                super::Point2::new(x1, y1),
+            ))],
+            thickness: super::Val::from_drawing(0.15),
+            base: super::Val::from_drawing(0.0),
+            height: super::Val::from_drawing(2.8),
+            exterior: super::Val::from_drawing(false),
+            role: super::Val::from_drawing(super::WallRole::Partition),
+            joins: Vec::new(),
+            refs: Vec::new(),
+            lock: None,
+        };
+        doc.building
+            .walls
+            .insert("W_N".into(), mk_wall("W_N", 0.0, 4.0, 4.0, 4.0));
+        doc.building
+            .walls
+            .insert("W_W".into(), mk_wall("W_W", 0.0, 0.0, 0.0, 4.0));
+        doc.building.fixtures.insert(
+            "FX_DESK".into(),
+            super::Fixture {
+                id: "FX_DESK".into(),
+                label: "DESK".into(),
+                storey: "F0".into(),
+                kind: "desk".into(),
+                room: None,
+                position: super::Point2::new(2.0, 1.0),
+                rotation_deg: 0.0,
+                width_m: 1.20,
+                depth_m: 0.825,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        doc.building.fixtures.insert(
+            "FX_SOFA".into(),
+            super::Fixture {
+                id: "FX_SOFA".into(),
+                label: "SOFA".into(),
+                storey: "F0".into(),
+                kind: "sofa".into(),
+                room: None,
+                position: super::Point2::new(1.5, 2.0),
+                rotation_deg: 180.0,
+                width_m: 0.85,
+                depth_m: 2.00,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        doc.building.fixtures.insert(
+            "FX_CT".into(),
+            super::Fixture {
+                id: "FX_CT".into(),
+                label: "CT".into(),
+                storey: "F0".into(),
+                kind: "coffee_table".into(),
+                room: None,
+                position: super::Point2::new(2.7, 2.0),
+                rotation_deg: 0.0,
+                width_m: 0.70,
+                depth_m: 1.10,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        doc.building.fixtures.insert(
+            "FX_SHW".into(),
+            super::Fixture {
+                id: "FX_SHW".into(),
+                label: "SHW".into(),
+                storey: "F0".into(),
+                kind: "shower".into(),
+                room: None,
+                position: super::Point2::new(0.55, 3.45),
+                rotation_deg: 90.0,
+                width_m: 0.90,
+                depth_m: 0.90,
+                height_m: None,
+                sill_m: 0.0,
+            },
+        );
+        super::orient_fixtures_against_walls(&mut doc, "F0");
+        assert!((doc.building.fixtures["FX_SOFA"].rotation_deg - 0.0).abs() < 1e-4);
+        assert!((doc.building.fixtures["FX_SHW"].rotation_deg - 270.0).abs() < 1e-4);
+        let dl = crate::export::compile_display_list(&doc);
+        let desk = dl
+            .elements
+            .iter()
+            .find(|e| e.entity_id == "FX_DESK")
+            .unwrap();
+        assert!(desk.bbox.min[1] >= 0.58 && desk.bbox.max[1] <= 1.42);
+    }
+
+    #[test]
+    fn collinear_wall_bridge_does_not_leapfrog_middle_wall() {
+        let mk_w = |id: &str, y0: f64, y1: f64| -> (super::Wall, String) {
+            (
+                super::Wall {
+                    id: id.into(),
+                    label: id.into(),
+                    storey: "F0".into(),
+                    axis: vec![super::Curve2::Line(super::Line2::new(
+                        super::Point2::new(10.55, y0),
+                        super::Point2::new(10.55, y1),
+                    ))],
+                    thickness: super::Val::from_drawing(0.10),
+                    base: super::Val::from_drawing(0.0),
+                    height: super::Val::from_drawing(2.8),
+                    exterior: super::Val::from_drawing(false),
+                    role: super::Val::from_drawing(super::WallRole::Partition),
+                    joins: Vec::new(),
+                    refs: Vec::new(),
+                    lock: None,
+                },
+                "W-block".into(),
+            )
+        };
+        let mut ws = vec![
+            mk_w("W_BOT", 2.5, 3.25),
+            mk_w("W_TOP", 7.05, 9.3),
+            mk_w("W_MID", 4.05, 6.2),
+        ];
+        super::bridge_collinear_wall_gaps(&mut ws);
+        // Should merge bottom+mid+top sequentially into 1 wall (never 2 overlapping walls!)
+        assert_eq!(ws.len(), 1);
     }
 }

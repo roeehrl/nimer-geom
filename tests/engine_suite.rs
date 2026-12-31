@@ -2982,7 +2982,7 @@ fn test_63_desk_mesh_includes_chair_and_coplanar_edges_suppressed() {
             position: Point2::new(2.0, 2.0),
             rotation_deg: 0.0,
             width_m: 1.20,
-            depth_m: 0.60,
+            depth_m: 0.825,
             height_m: None,
             sill_m: 0.0,
         },
@@ -3029,13 +3029,14 @@ fn test_63_desk_mesh_includes_chair_and_coplanar_edges_suppressed() {
         .find(|e| e.entity_id == "DESK1")
         .expect("desk element");
     assert!(
-        desk.bbox.max[1] >= 2.71,
-        "desk bbox should include tucked chair past y=2.72, got max_y={}",
+        desk.bbox.min[1] >= 1.58 && desk.bbox.max[1] <= 2.42,
+        "chair-inclusive desk bbox must stay inside its 0.825m OBB, got [{}, {}]",
+        desk.bbox.min[1],
         desk.bbox.max[1]
     );
     assert!(
-        (desk.bbox.max[2] - 0.84).abs() < 1e-4,
-        "desk bbox should reach chair backrest height 0.84, got {}",
+        (desk.bbox.max[2] - 0.85).abs() < 1e-4,
+        "desk bbox should reach chair backrest height 0.85, got {}",
         desk.bbox.max[2]
     );
     let fabric_batch = dl

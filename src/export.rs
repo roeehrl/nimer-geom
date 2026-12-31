@@ -735,32 +735,73 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             }
         }
         "tv" => {
-            let stand_d = hw.min(0.14);
             let screen_w = hd.max(0.45);
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -stand_d,
-                stand_d,
-                -0.22,
-                0.22,
-                elev,
-                elev + 0.46,
-                "mat_furn_wood",
-            );
-            add_oriented_box(
-                &mut fs,
-                c,
-                rot,
-                -0.035,
-                0.035,
-                -screen_w,
-                screen_w,
-                elev + 0.50,
-                elev + 1.18,
-                "mat_tv_screen",
-            );
+            let sill = fx.sill_m;
+            if sill >= 0.55 {
+                let scr_h = fx.height_m.unwrap_or(0.68).clamp(0.40, 1.25);
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -0.06,
+                    -0.03,
+                    -0.18,
+                    0.18,
+                    elev + sill + 0.18,
+                    elev + sill + 0.44,
+                    "mat_window_frame",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -0.03,
+                    0.03,
+                    -screen_w,
+                    screen_w,
+                    elev + sill,
+                    elev + sill + scr_h,
+                    "mat_tv_screen",
+                );
+            } else {
+                let stand_d = hw.min(0.14);
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -stand_d,
+                    stand_d,
+                    -0.18,
+                    0.18,
+                    elev + 0.46,
+                    elev + 0.485,
+                    "mat_window_frame",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -0.025,
+                    0.025,
+                    -0.05,
+                    0.05,
+                    elev + 0.485,
+                    elev + 0.54,
+                    "mat_window_frame",
+                );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -0.03,
+                    0.03,
+                    -screen_w,
+                    screen_w,
+                    elev + 0.53,
+                    elev + 1.20,
+                    "mat_tv_screen",
+                );
+            }
         }
         "media_console" => {
             add_oriented_box(
@@ -803,17 +844,16 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
         }
         "dining_table" => {
             let h = 0.75;
-            if hw.max(hd) >= 0.55 && hw.min(hd) >= 0.42 {
-                // CAD dining_table blocks encompass chairs inside (2*hw × 2*hd). Inset the
-                // tabletop along the chair sides and place tucked chairs inside the footprint
-                // so the rendered mesh adds zero AABB expansion.
+            if hw.max(hd) >= 0.65 && hw.min(hd) >= 0.52 {
+                // Chair-inclusive CAD dining block (2*hw × 2*hd): inset the tabletop and
+                // place contrasting fabric-back chairs strictly inside the footprint.
                 let (long_h, short_h, table_rot) = if hw >= hd {
                     (hw, hd, rot)
                 } else {
                     (hd, hw, rot + 90.0)
                 };
-                let chair_band = 0.16_f64.min(short_h * 0.28);
-                let table_hd = (short_h - chair_band).max(0.24);
+                let chair_band = (short_h - 0.40).clamp(0.20, 0.28);
+                let table_hd = (short_h - chair_band).max(0.32);
                 add_oriented_box(
                     &mut fs,
                     c,
@@ -838,18 +878,22 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                     "mat_furn_wood",
                 );
                 let n_chairs = ((2.0 * long_h / 0.58).floor() as usize).clamp(1, 4);
-                let span = 2.0 * long_h;
-                let step = span / n_chairs as f64;
-                let seat_hw = (0.20_f64).min(step * 0.42);
-                let seat_depth = 0.34_f64.min(short_h * 0.48);
+                let step = (2.0 * long_h) / n_chairs as f64;
+                let seat_hw = 0.20_f64.min(step * 0.42);
+                let seat_d = 0.36_f64.min(short_h * 0.60);
                 for i in 0..n_chairs {
                     let lx = -long_h + step * (i as f64 + 0.5);
                     for sign in [-1.0_f64, 1.0_f64] {
                         let outer = sign * (short_h - 0.01);
-                        let back_in = sign * (short_h - 0.05);
-                        let seat_in = sign * (short_h - 0.05 - seat_depth);
+                        let back_in = sign * (short_h - 0.06);
+                        let seat_in = sign * (short_h - 0.06 - seat_d);
                         let (by0, by1) = (outer.min(back_in), outer.max(back_in));
                         let (sy0, sy1) = (back_in.min(seat_in), back_in.max(seat_in));
+                        let cy_ch = 0.5 * (outer + seat_in);
+                        let rad = table_rot.to_radians();
+                        let ch_c = c
+                            + Vec2::new(-d_sin(rad), d_cos(rad)).scale(cy_ch)
+                            + Vec2::new(d_cos(rad), d_sin(rad)).scale(lx);
                         add_oriented_box(
                             &mut fs,
                             c,
@@ -859,7 +903,7 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                             sy0,
                             sy1,
                             elev + 0.43,
-                            elev + 0.46,
+                            elev + 0.47,
                             "mat_furn_fabric",
                         );
                         add_oriented_box(
@@ -870,8 +914,19 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                             lx + seat_hw,
                             by0,
                             by1,
-                            elev + 0.46,
-                            elev + 0.84,
+                            elev + 0.47,
+                            elev + 0.86,
+                            "mat_furn_fabric",
+                        );
+                        add_four_legs(
+                            &mut fs,
+                            ch_c,
+                            table_rot,
+                            (seat_hw - 0.01).max(0.06),
+                            (0.5 * (outer - seat_in).abs() - 0.01).max(0.06),
+                            0.035,
+                            elev,
+                            elev + 0.43,
                             "mat_furn_wood",
                         );
                     }
@@ -903,45 +958,66 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             }
         }
         "desk" => {
-            // Tabletop and side leg panels
-            for (x0, x1, z0, z1) in [
-                (-hw, hw, elev + 0.71, elev + 0.75),
-                (-hw, -hw + 0.04, elev, elev + 0.71),
-                (hw - 0.04, hw, elev, elev + 0.71),
-            ] {
-                add_oriented_box(&mut fs, c, rot, x0, x1, -hd, hd, z0, z1, "mat_furn_wood");
-            }
-            // Tucked desk chair centered at local y = hd + 0.22 (seat y = hd+0.02..hd+0.42)
-            let rad = rot.to_radians();
-            let chair_c = c + Vec2::new(-d_sin(rad), d_cos(rad)).scale(hd + 0.22);
-            for (ly0, z0, z1) in [
-                (-0.20, elev + 0.43, elev + 0.47),
-                (0.16, elev + 0.47, elev + 0.84),
-            ] {
+            if fx.depth_m >= 0.74 {
+                // Chair-inclusive CAD desk block (e.g. 1.20 × 0.825 m): desk flush to -Y, chair tucked inside +Y.
+                let desk_d = 0.60_f64.min(fx.depth_m - 0.18);
+                let dy1 = -hd + desk_d;
+                for (x0, x1, z0, z1) in [
+                    (-hw, hw, elev + 0.71, elev + 0.75),
+                    (-hw, -hw + 0.04, elev, elev + 0.71),
+                    (hw - 0.04, hw, elev, elev + 0.71),
+                ] {
+                    add_oriented_box(&mut fs, c, rot, x0, x1, -hd, dy1, z0, z1, "mat_furn_wood");
+                }
+                let sy0 = (dy1 - 0.14).max(-hd + 0.08);
+                let back_y0 = (hd - 0.05).max(sy0 + 0.04);
+                let chw = 0.21_f64.min(hw - 0.06);
                 add_oriented_box(
                     &mut fs,
-                    chair_c,
+                    c,
                     rot,
-                    -0.22,
-                    0.22,
-                    ly0,
-                    0.20,
-                    z0,
-                    z1,
+                    -chw,
+                    chw,
+                    sy0,
+                    hd,
+                    elev + 0.43,
+                    elev + 0.47,
                     "mat_furn_fabric",
                 );
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    -chw,
+                    chw,
+                    back_y0,
+                    hd,
+                    elev + 0.47,
+                    elev + 0.85,
+                    "mat_furn_fabric",
+                );
+                let rad = rot.to_radians();
+                let ch_c = c + Vec2::new(-d_sin(rad), d_cos(rad)).scale(0.5 * (sy0 + hd));
+                add_four_legs(
+                    &mut fs,
+                    ch_c,
+                    rot,
+                    (chw - 0.01).max(0.06),
+                    (0.5 * (hd - sy0) - 0.01).max(0.06),
+                    0.035,
+                    elev,
+                    elev + 0.43,
+                    "mat_furn_wood",
+                );
+            } else {
+                for (x0, x1, z0, z1) in [
+                    (-hw, hw, elev + 0.71, elev + 0.75),
+                    (-hw, -hw + 0.04, elev, elev + 0.71),
+                    (hw - 0.04, hw, elev, elev + 0.71),
+                ] {
+                    add_oriented_box(&mut fs, c, rot, x0, x1, -hd, hd, z0, z1, "mat_furn_wood");
+                }
             }
-            add_four_legs(
-                &mut fs,
-                chair_c,
-                rot,
-                0.20,
-                0.18,
-                0.04,
-                elev,
-                elev + 0.43,
-                "mat_furn_wood",
-            );
         }
         "rug" => {
             add_oriented_box(
@@ -1064,17 +1140,64 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
             }
         }
         "kitchen_sink" => {
+            let rim = 0.045_f64.min(hw * 0.25).min(hd * 0.25);
+            let deck = 0.09_f64.min(hd * 0.42);
+            let z_top = elev + 0.90;
+            // Stainless rim around recessed dark basin + rear faucet deck at -Y
+            for (x0, x1, y0, y1) in [
+                (-hw, hw, -hd, -hd + deck),
+                (-hw, hw, hd - rim, hd),
+                (-hw, -hw + rim, -hd + deck, hd - rim),
+                (hw - rim, hw, -hd + deck, hd - rim),
+            ] {
+                add_oriented_box(
+                    &mut fs,
+                    c,
+                    rot,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    z_top,
+                    z_top + 0.035,
+                    "mat_appliance_steel",
+                );
+            }
             add_oriented_box(
                 &mut fs,
                 c,
                 rot,
-                -hw,
-                hw,
-                -hd,
-                hd,
-                elev + 0.86,
-                elev + 0.91,
-                "mat_appliance_steel",
+                -hw + rim,
+                hw - rim,
+                -hd + deck,
+                hd - rim,
+                z_top + 0.002,
+                z_top + 0.008,
+                "mat_window_frame",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -0.015,
+                0.015,
+                -hd + 0.03,
+                -hd + 0.06,
+                z_top + 0.035,
+                z_top + 0.22,
+                "mat_railing",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                -0.012,
+                0.012,
+                -hd + 0.03,
+                (-hd + 0.20).min(hd - 0.04),
+                z_top + 0.19,
+                z_top + 0.22,
+                "mat_railing",
             );
         }
         "stove" => {
@@ -1121,6 +1244,18 @@ fn synthesize_fixture_faceset(fx: &Fixture, elev: f64) -> FaceSet {
                 elev,
                 elev + 1.82,
                 "mat_appliance_steel",
+            );
+            add_oriented_box(
+                &mut fs,
+                c,
+                rot,
+                hw * 0.62,
+                hw * 0.72,
+                hd,
+                hd + 0.025,
+                elev + 0.92,
+                elev + 1.55,
+                "mat_window_frame",
             );
         }
         "wc" | "toilet" => {
