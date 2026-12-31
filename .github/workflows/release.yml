@@ -64,25 +64,31 @@ jobs:
         with:
           key: wasm
 
-      - name: Install wasm-bindgen-cli 0.2.130
+      - name: Install wasm-bindgen-cli 0.2.130 and Binaryen wasm-opt
         run: |
           curl -fsSL https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
             | tar -xz --strip-components=1 -C /usr/local/bin wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-x86_64-linux.tar.gz \
+            | tar -xz --strip-components=2 -C /usr/local/bin binaryen-version_119/bin/wasm-opt
           wasm-bindgen --version
+          wasm-opt --version
 
       - name: Build release WASM package and enforce 500 KB gzip budget
         run: |
           cargo build --target wasm32-unknown-unknown --release --features wasm --lib
           WASM_FILE="target/wasm32-unknown-unknown/release/nimer_geom.wasm"
           RAW_BYTES=$(wc -c < "$WASM_FILE")
-          GZ_BYTES=$(gzip -9 -c "$WASM_FILE" | wc -c)
-          echo "Raw WASM size: ${RAW_BYTES} bytes"
-          echo "Gzipped (-9) WASM size: ${GZ_BYTES} bytes"
+          echo "Raw cargo WASM size: ${RAW_BYTES} bytes"
+          wasm-bindgen --target web --out-dir pkg "$WASM_FILE"
+          wasm-opt -Oz --all-features pkg/nimer_geom_bg.wasm -o pkg/nimer_geom_bg.wasm
+          OPT_BYTES=$(wc -c < pkg/nimer_geom_bg.wasm)
+          GZ_BYTES=$(gzip -9 -c pkg/nimer_geom_bg.wasm | wc -c)
+          echo "Optimized pkg/nimer_geom_bg.wasm size: ${OPT_BYTES} bytes"
+          echo "Gzipped (-9) pkg/nimer_geom_bg.wasm size: ${GZ_BYTES} bytes"
           if [ "$GZ_BYTES" -gt 512000 ]; then
             echo "::error::Compressed WASM size (${GZ_BYTES} B) exceeds 500 KB (512000 B) budget!"
             exit 1
           fi
-          wasm-bindgen --target web --out-dir pkg "$WASM_FILE"
           tar -czf nimer-geom-wasm.tar.gz pkg/
           ls -lh nimer-geom-wasm.tar.gz
 

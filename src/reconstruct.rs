@@ -1930,7 +1930,7 @@ fn classify_fixture_block(
     if contains_token(layer_lower, "sanit|סניטר") {
         let hi = w_m.max(d_m);
         let lo = w_m.min(d_m);
-        if is_shower_symbol
+        if (is_shower_symbol && (0.65..=2.20).contains(&hi) && lo >= 0.65)
             || ((0.75..=1.25).contains(&hi)
                 && (0.75..=1.15).contains(&lo)
                 && (hi - lo).abs() <= 0.15
@@ -3783,6 +3783,18 @@ mod tests {
             "expected collinear door gap bridged, got W_COL_A.end.x={}, W_COL_B.start.x={}",
             wc.end.x,
             wcb.start.x
+        );
+    }
+
+    #[test]
+    fn rectangular_walk_in_shower_symbol_classifies_as_shower() {
+        assert_eq!(
+            super::classify_fixture_block("*u458", "sanit", 1.475, 0.825, &[], true, false),
+            Some("shower")
+        );
+        assert_eq!(
+            super::classify_fixture_block("*u458", "sanit", 1.475, 0.825, &[], false, false),
+            Some("vanity_sink")
         );
     }
 }

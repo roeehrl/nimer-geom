@@ -38,11 +38,22 @@ jobs:
           cargo build --release --bin nimer-geom
           ./target/release/nimer-geom registries > /dev/null
 
+      - name: Install wasm-bindgen-cli 0.2.130 and Binaryen wasm-opt
+        run: |
+          curl -fsSL https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz --strip-components=1 -C /usr/local/bin wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-x86_64-linux.tar.gz \
+            | tar -xz --strip-components=2 -C /usr/local/bin binaryen-version_119/bin/wasm-opt
+          wasm-bindgen --version
+          wasm-opt --version
+
       - name: Build release WebAssembly & enforce <= 500 KB gzipped budget
         run: |
-          cargo build --release --target wasm32-unknown-unknown --features wasm
-          WASM_GZ_BYTES=$(gzip -9 -c target/wasm32-unknown-unknown/release/nimer_geom.wasm | wc -c)
-          echo "Compressed nimer_geom.wasm.gz size: ${WASM_GZ_BYTES} bytes"
+          cargo build --release --target wasm32-unknown-unknown --features wasm --lib
+          wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/nimer_geom.wasm
+          wasm-opt -Oz --all-features pkg/nimer_geom_bg.wasm -o pkg/nimer_geom_bg.wasm
+          WASM_GZ_BYTES=$(gzip -9 -c pkg/nimer_geom_bg.wasm | wc -c)
+          echo "Compressed pkg/nimer_geom_bg.wasm.gz size: ${WASM_GZ_BYTES} bytes"
           if [ "${WASM_GZ_BYTES}" -gt 512000 ]; then
             echo "ERROR: Compressed WASM (${WASM_GZ_BYTES} B) exceeds 500 KB (512000 B) budget!"
             exit 1
